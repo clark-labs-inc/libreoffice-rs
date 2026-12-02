@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fontdb::Database;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 use subsetter::{subset, GlyphRemapper};
-use ttf_parser::{Face, GlyphId};
 
 use crate::{LoError, Result};
 
@@ -93,35 +94,58 @@ pub(crate) fn build_unicode_fonts(chars: &BTreeSet<char>) -> Result<Vec<Embedded
         database.load_system_fonts();
     }
 
-    let mut candidates = database.faces().collect::<Vec<_>>();
-    candidates.sort_by_key(|face| std::cmp::Reverse(font_preference(face)));
+    let candidates = database
+        .faces()
+        .filter(|face| !is_placeholder_font(face))
+        .collect::<Vec<_>>();
     let mut remaining = chars.clone();
     let mut fonts = Vec::new();
     while !remaining.is_empty() {
-        let mut selected = None;
-        let mut selected_chars = BTreeSet::new();
+        let mut ranked = Vec::new();
         for face in &candidates {
             let covered = database
                 .with_face_data(face.id, |data, index| {
-                    Face::parse(data, index)
+                    FontRef::from_index(data, index)
                         .ok()
-                        .map(|parsed| {
-                            remaining
-                                .iter()
-                                .filter(|ch| parsed.glyph_index(**ch).is_some())
-                                .copied()
-                                .collect::<BTreeSet<_>>()
-                        })
+                        .filter(has_vector_outlines)
+                        .map(|parsed| covered_unique_chars(&parsed, &remaining))
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
-            if covered.len() > selected_chars.len() {
-                selected = Some(face);
-                selected_chars = covered;
+            if !covered.is_empty() {
+                ranked.push((*face, covered));
             }
         }
-        let Some(selected) = selected.filter(|_| !selected_chars.is_empty()) else {
-            let sample = remaining
+        ranked.sort_by(|(left_face, left_chars), (right_face, right_chars)| {
+            right_chars
+                .len()
+                .cmp(&left_chars.len())
+                .then_with(|| font_preference(right_face).cmp(&font_preference(left_face)))
+        });
+
+        let mut built = None;
+        for (face, covered) in ranked {
+            let result = database
+                .with_face_data(face.id, |data, index| {
+                    build_from_face(data, index, &face.post_script_name, &covered)
+                })
+                .ok_or_else(|| LoError::Io("reading selected Unicode PDF font".to_string()));
+            if let Ok(Ok(font)) = result {
+                built = Some((font, covered));
+                break;
+            }
+        }
+
+        let Some((font, covered)) = built else {
+            let missing_alnum = remaining
+                .iter()
+                .filter(|ch| ch.is_alphanumeric())
+                .copied()
+                .collect::<Vec<_>>();
+            if missing_alnum.is_empty() {
+                break;
+            }
+            let sample = missing_alnum
                 .iter()
                 .take(8)
                 .map(|ch| format!("U+{:04X}", *ch as u32))
@@ -131,20 +155,51 @@ pub(crate) fn build_unicode_fonts(chars: &BTreeSet<char>) -> Result<Vec<Embedded
                 "no installed font can preserve Unicode PDF text; missing {sample}; install Noto Sans CJK and Noto Symbols or set {FONT_OVERRIDE_ENV}"
             )));
         };
-        let font = database
-            .with_face_data(selected.id, |data, index| {
-                build_from_face(
-                    data,
-                    index,
-                    &selected.post_script_name,
-                    &selected_chars,
-                )
-            })
-            .ok_or_else(|| LoError::Io("reading selected Unicode PDF font".to_string()))??;
-        remaining.retain(|ch| !selected_chars.contains(ch));
+        remaining.retain(|ch| !covered.contains(ch));
         fonts.push(font);
     }
     Ok(fonts)
+}
+
+fn is_placeholder_font(face: &fontdb::FaceInfo) -> bool {
+    face.families
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(std::iter::once(face.post_script_name.as_str()))
+        .any(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("lastresort") || lower.contains("last resort")
+        })
+}
+
+fn has_vector_outlines(parsed: &FontRef<'_>) -> bool {
+    let has_outlines = parsed.table_data(Tag::new(b"glyf")).is_some()
+        || parsed.table_data(Tag::new(b"CFF ")).is_some();
+    let is_bitmap_emoji = parsed.table_data(Tag::new(b"CBDT")).is_some()
+        || parsed.table_data(Tag::new(b"sbix")).is_some();
+    has_outlines && !is_bitmap_emoji
+}
+
+fn covered_unique_chars(parsed: &FontRef<'_>, remaining: &BTreeSet<char>) -> BTreeSet<char> {
+    let charmap = parsed.charmap();
+    let mut used_gids = BTreeSet::new();
+    let mut covered = BTreeSet::new();
+    for &ch in remaining {
+        let Some(glyph) = charmap.map(ch) else {
+            continue;
+        };
+        let raw_gid = glyph.to_u32();
+        if raw_gid == 0 {
+            continue;
+        }
+        let Ok(old_gid) = u16::try_from(raw_gid) else {
+            continue;
+        };
+        if used_gids.insert(old_gid) {
+            covered.insert(ch);
+        }
+    }
+    covered
 }
 
 fn build_from_face(
@@ -153,18 +208,24 @@ fn build_from_face(
     post_script_name: &str,
     chars: &BTreeSet<char>,
 ) -> Result<EmbeddedUnicodeFont> {
-    let face = Face::parse(data, face_index)
+    let face = FontRef::from_index(data, face_index)
         .map_err(|_| LoError::Parse("selected Unicode PDF font is malformed".to_string()))?;
+    let charmap = face.charmap();
+    let metrics = face.metrics(Size::unscaled(), LocationRef::default());
+    let glyph_metrics = face.glyph_metrics(Size::unscaled(), LocationRef::default());
     let mut remapper = GlyphRemapper::new();
     let mut old_glyphs = BTreeMap::new();
     for ch in chars {
-        let glyph = face.glyph_index(*ch).ok_or_else(|| {
+        let glyph = charmap.map(*ch).ok_or_else(|| {
             LoError::Unsupported(format!(
                 "selected Unicode PDF font is missing U+{:04X}",
                 *ch as u32
             ))
         })?;
-        if let Some(previous) = old_glyphs.insert(glyph.0, *ch) {
+        let old_gid = u16::try_from(glyph.to_u32()).map_err(|_| {
+            LoError::Unsupported("Unicode PDF glyph exceeds the CID range".to_string())
+        })?;
+        if let Some(previous) = old_glyphs.insert(old_gid, *ch) {
             if previous != *ch {
                 return Err(LoError::Unsupported(format!(
                     "Unicode PDF font aliases U+{:04X} and U+{:04X} to one glyph",
@@ -172,25 +233,30 @@ fn build_from_face(
                 )));
             }
         }
-        remapper.remap(glyph.0);
+        remapper.remap(old_gid);
     }
 
-    let units_per_em = face.units_per_em().max(1) as u32;
+    let units_per_em = metrics.units_per_em.max(1) as u32;
     let widths = remapper
         .remapped_gids()
         .map(|old_gid| {
-            let advance = face.glyph_hor_advance(GlyphId(old_gid)).unwrap_or(units_per_em as u16);
+            let advance = glyph_metrics
+                .advance_width(GlyphId::new(old_gid as u32))
+                .unwrap_or(units_per_em as f32);
             ((advance as u32 * 1000 + units_per_em / 2) / units_per_em).min(u16::MAX as u32)
                 as u16
         })
         .collect::<Vec<_>>();
     let mut char_to_cid = BTreeMap::new();
     for ch in chars {
-        let old_gid = face.glyph_index(*ch).expect("coverage checked").0;
+        let old_gid = u16::try_from(charmap.map(*ch).expect("coverage checked").to_u32())
+            .expect("CID range checked");
         char_to_cid.insert(*ch, remapper.get(old_gid).expect("glyph remapped"));
     }
-    let bbox = face.global_bounding_box();
-    let scale_metric = |value: i16| -> i16 {
+    let bbox = metrics.bounds.ok_or_else(|| {
+        LoError::Parse("selected Unicode PDF font has no global bounds".to_string())
+    })?;
+    let scale_metric = |value: f32| -> i16 {
         ((value as i32 * 1000) / units_per_em as i32)
             .clamp(i16::MIN as i32, i16::MAX as i32) as i16
     };
@@ -208,20 +274,20 @@ fn build_from_face(
         bytes: subset,
         is_true_type,
         widths,
-        ascent: scale_metric(face.ascender()),
-        descent: scale_metric(face.descender()),
+        ascent: scale_metric(metrics.ascent),
+        descent: scale_metric(metrics.descent),
         bbox: (
             scale_metric(bbox.x_min),
             scale_metric(bbox.y_min),
             scale_metric(bbox.x_max),
             scale_metric(bbox.y_max),
         ),
-        italic_angle: face.italic_angle(),
+        italic_angle: metrics.italic_angle,
         char_to_cid,
     })
 }
 
-fn font_preference(face: &fontdb::FaceInfo) -> u8 {
+fn font_preference(face: &fontdb::FaceInfo) -> u16 {
     let names = face
         .families
         .iter()
@@ -229,6 +295,7 @@ fn font_preference(face: &fontdb::FaceInfo) -> u8 {
         .chain(std::iter::once(face.post_script_name.to_ascii_lowercase()))
         .collect::<Vec<_>>()
         .join(" ");
+    let mut base: u16 = 0;
     for (needle, score) in [
         ("noto sans cjk sc", 100),
         ("noto sans sc", 95),
@@ -238,12 +305,23 @@ fn font_preference(face: &fontdb::FaceInfo) -> u8 {
         ("hiragino sans gb", 75),
         ("droid sans fallback", 70),
         ("wenquanyi", 65),
+        ("noto sans symbols 2", 55),
+        ("notosanssymbols2", 55),
+        ("noto sans symbols", 50),
+        ("notosanssymbols", 50),
+        ("noto sans", 45),
+        ("dejavu sans", 40),
+        ("liberation sans", 35),
+        ("symbola", 30),
     ] {
         if names.contains(needle) {
-            return score;
+            base = score;
+            break;
         }
     }
-    0
+    let style_bonus = u16::from(face.style == fontdb::Style::Normal) * 2
+        + u16::from(face.weight == fontdb::Weight::NORMAL);
+    base * 4 + style_bonus
 }
 
 fn pdf_name(value: &str) -> String {

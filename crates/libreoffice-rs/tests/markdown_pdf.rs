@@ -1,28 +1,56 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libreoffice_pure::{convert_path_bytes, markdown_to_pdf_bytes};
 use lo_core::{parse_pdf, RasterImage, Rgba};
 
-struct UnicodeFontOverride(Option<std::ffi::OsString>);
+static UNICODE_FONT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct UnicodeFontOverride {
+    previous: Option<std::ffi::OsString>,
+    _guard: MutexGuard<'static, ()>,
+}
 
 impl UnicodeFontOverride {
-    fn test_fixtures() -> Self {
+    fn set(paths: &[PathBuf]) -> Self {
+        let guard = UNICODE_FONT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::env::var_os("LIBREOFFICE_PURE_UNICODE_FONT");
+        let joined = std::env::join_paths(paths).expect("font fixture paths");
+        std::env::set_var("LIBREOFFICE_PURE_UNICODE_FONT", joined);
+        Self {
+            previous,
+            _guard: guard,
+        }
+    }
+
+    fn system_default() -> Self {
+        let guard = UNICODE_FONT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("LIBREOFFICE_PURE_UNICODE_FONT");
+        std::env::remove_var("LIBREOFFICE_PURE_UNICODE_FONT");
+        Self {
+            previous,
+            _guard: guard,
+        }
+    }
+
+    fn test_fixtures() -> Self {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/NotoSansSC-regression.ttf");
         let symbols = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/NotoSansSymbols2-regression.ttf");
-        let fixtures = std::env::join_paths([fixtures, symbols]).expect("font fixture paths");
-        std::env::set_var("LIBREOFFICE_PURE_UNICODE_FONT", fixtures);
-        Self(previous)
+        Self::set(&[fixtures, symbols])
     }
 }
 
 impl Drop for UnicodeFontOverride {
     fn drop(&mut self) {
-        if let Some(previous) = self.0.take() {
+        if let Some(previous) = self.previous.take() {
             std::env::set_var("LIBREOFFICE_PURE_UNICODE_FONT", previous);
         } else {
             std::env::remove_var("LIBREOFFICE_PURE_UNICODE_FONT");
@@ -205,5 +233,33 @@ fn markdown_pdf_embeds_and_extracts_simplified_chinese() {
             .count(),
         2,
         "Chinese and symbol fallback fonts should both be embedded"
+    );
+}
+
+#[test]
+fn markdown_pdf_handles_symbols_nbsp_and_uncovered_emoji_with_system_fonts() {
+    let _font = UnicodeFontOverride::system_default();
+    let markdown = "# Commercial Data Map\n\n- ✔ License verified (EN\u{00A0}↔\u{00A0}ES → RL)\n- ⛔ Avoid list item\n- ⚠️ Warning with VS16 and 🧩 modern emoji\n\n🧩\n";
+    let pdf = markdown_to_pdf_bytes("symbols-regression.md", markdown.as_bytes())
+        .expect("render Markdown with symbols, NBSP, and emoji");
+    assert!(pdf.starts_with(b"%PDF-1.4"));
+    let parsed = parse_pdf(&pdf).expect("parse symbol PDF");
+    let text = parsed.extract_text();
+    assert!(text.contains("Commercial Data Map"), "{text:?}");
+    assert!(text.contains("License verified"), "{text:?}");
+    assert!(text.contains("Avoid list item"), "{text:?}");
+    assert!(text.contains("Warning with VS16"), "{text:?}");
+}
+
+#[test]
+fn markdown_pdf_still_fails_closed_when_alphanumeric_script_has_no_font() {
+    let symbols_only = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/NotoSansSymbols2-regression.ttf");
+    let _font = UnicodeFontOverride::set(&[symbols_only]);
+    let err = markdown_to_pdf_bytes("missing-arabic.md", "# عنوان\n\nمرحبا بالعالم\n".as_bytes())
+        .expect_err("missing Arabic script must still fail closed");
+    assert!(
+        err.to_string().contains("no installed font can preserve Unicode PDF text"),
+        "unexpected error: {err}"
     );
 }
