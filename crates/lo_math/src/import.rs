@@ -52,12 +52,10 @@ fn parse_odf_formula(bytes: &[u8]) -> Result<FormulaNode> {
         return Err(LoError::Parse("unexpected math content.xml".to_string()));
     };
     let inner = math_node
-        .children
-        .iter()
+        .child_nodes()
         .find(|child| !matches!(child.local_name(), "annotation" | "annotation-xml"))
-        .cloned()
-        .unwrap_or(math_node);
-    parse_mathml_root(&inner)
+        .unwrap_or(&math_node);
+    parse_mathml_root(inner)
 }
 
 fn parse_mathml_root(root: &XmlNode) -> Result<FormulaNode> {
@@ -69,7 +67,7 @@ fn parse_mathml_root(root: &XmlNode) -> Result<FormulaNode> {
 
 fn parse_mathml_sequence(node: &XmlNode) -> Result<FormulaNode> {
     let mut items = Vec::new();
-    for child in &node.children {
+    for child in node.child_nodes() {
         if matches!(child.local_name(), "annotation" | "annotation-xml") {
             continue;
         }
@@ -97,13 +95,12 @@ fn parse_mathml_node(node: &XmlNode) -> Result<FormulaNode> {
         "mo" => FormulaNode::Symbol(node.text_content().trim().to_string()),
         "mtext" => FormulaNode::Identifier(node.text_content().trim().to_string()),
         "mfrac" => {
-            let a = node
-                .children
-                .first()
+            let mut kids = node.child_nodes();
+            let a = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("mfrac missing numerator".to_string()))?;
-            let b = node
-                .children
-                .get(1)
+            let b = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("mfrac missing denominator".to_string()))?;
             FormulaNode::Fraction {
                 numerator: Box::new(parse_mathml_node(a)?),
@@ -119,13 +116,12 @@ fn parse_mathml_node(node: &XmlNode) -> Result<FormulaNode> {
             ])
         }
         "msup" => {
-            let base = node
-                .children
-                .first()
+            let mut kids = node.child_nodes();
+            let base = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msup missing base".to_string()))?;
-            let exp = node
-                .children
-                .get(1)
+            let exp = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msup missing exponent".to_string()))?;
             FormulaNode::Superscript {
                 base: Box::new(parse_mathml_node(base)?),
@@ -133,13 +129,12 @@ fn parse_mathml_node(node: &XmlNode) -> Result<FormulaNode> {
             }
         }
         "msub" => {
-            let base = node
-                .children
-                .first()
+            let mut kids = node.child_nodes();
+            let base = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msub missing base".to_string()))?;
-            let sub = node
-                .children
-                .get(1)
+            let sub = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msub missing subscript".to_string()))?;
             FormulaNode::Subscript {
                 base: Box::new(parse_mathml_node(base)?),
@@ -147,17 +142,15 @@ fn parse_mathml_node(node: &XmlNode) -> Result<FormulaNode> {
             }
         }
         "msubsup" => {
-            let base = node
-                .children
-                .first()
+            let mut kids = node.child_nodes();
+            let base = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msubsup missing base".to_string()))?;
-            let sub = node
-                .children
-                .get(1)
+            let sub = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msubsup missing subscript".to_string()))?;
-            let sup = node
-                .children
-                .get(2)
+            let sup = kids
+                .next()
                 .ok_or_else(|| LoError::Parse("msubsup missing superscript".to_string()))?;
             FormulaNode::Subscript {
                 base: Box::new(FormulaNode::Superscript {
@@ -170,7 +163,7 @@ fn parse_mathml_node(node: &XmlNode) -> Result<FormulaNode> {
         "mfenced" => FormulaNode::Group(vec![parse_mathml_sequence(node)?]),
         "none" => FormulaNode::Group(Vec::new()),
         _ => {
-            if node.children.is_empty() {
+            if node.child_nodes().next().is_none() {
                 let text = node.text_content();
                 if text.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
                     FormulaNode::Number(text)

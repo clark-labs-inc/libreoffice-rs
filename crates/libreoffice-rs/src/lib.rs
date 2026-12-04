@@ -611,7 +611,7 @@ fn patch_xlsx_sheet_formula_cache(
         return Ok(());
     };
     let mut shared_formulas: BTreeMap<String, (CellAddr, String)> = BTreeMap::new();
-    for row in &mut sheet_data.children {
+    for row in sheet_data.child_nodes_mut() {
         if row.local_name() != "row" {
             continue;
         }
@@ -619,7 +619,7 @@ fn patch_xlsx_sheet_formula_cache(
             .attr("r")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(1);
-        for cell in &mut row.children {
+        for cell in row.child_nodes_mut() {
             if cell.local_name() == "c" {
                 patch_formula_cell(
                     cell,
@@ -631,10 +631,7 @@ fn patch_xlsx_sheet_formula_cache(
                 )?;
             }
         }
-        sync_node_items_from_children(row);
     }
-    sync_node_items_from_children(sheet_data);
-    sync_node_items_from_children(root);
     Ok(())
 }
 
@@ -649,7 +646,7 @@ fn walk_formula_cells(
         return Ok(());
     };
     let mut shared_formulas: BTreeMap<String, (CellAddr, String)> = BTreeMap::new();
-    for row in &sheet_data.children {
+    for row in sheet_data.child_nodes() {
         if row.local_name() != "row" {
             continue;
         }
@@ -657,7 +654,7 @@ fn walk_formula_cells(
             .attr("r")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(1);
-        for cell in &row.children {
+        for cell in row.child_nodes() {
             if cell.local_name() != "c" {
                 continue;
             }
@@ -733,7 +730,7 @@ fn resolve_formula_for_cell(
     let mut formula_text = None;
     let mut formula_kind = None;
     let mut shared_index = None;
-    for child in &cell.children {
+    for child in cell.child_nodes() {
         if child.local_name() == "f" {
             formula_text = Some(text_content(child));
             formula_kind = child.attr("t").map(str::to_string);
@@ -837,14 +834,7 @@ fn parse_a1_cell_ref(input: &str) -> Option<(usize, usize)> {
 }
 
 fn text_content(node: &XmlNode) -> String {
-    let mut out = String::new();
-    if !node.text.is_empty() {
-        out.push_str(&node.text);
-    }
-    for child in &node.children {
-        out.push_str(&text_content(child));
-    }
-    out
+    node.text_content()
 }
 
 // ---------------------------------------------------------------------------
@@ -991,8 +981,7 @@ fn row_deleted(node: &XmlNode) -> bool {
     }
     node.child("trPr")
         .map(|trpr| {
-            trpr.children
-                .iter()
+            trpr.child_nodes()
                 .any(|child| matches!(child.local_name(), "del" | "cellDel" | "cellMerge"))
         })
         .unwrap_or(false)
@@ -1004,8 +993,7 @@ fn cell_deleted(node: &XmlNode) -> bool {
     }
     node.child("tcPr")
         .map(|tcpr| {
-            tcpr.children
-                .iter()
+            tcpr.child_nodes()
                 .any(|child| matches!(child.local_name(), "cellDel" | "del"))
         })
         .unwrap_or(false)
@@ -1021,7 +1009,7 @@ fn collect_comment_ids(node: &XmlNode, out: &mut BTreeSet<String>) {
             out.insert(id.to_string());
         }
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         collect_comment_ids(child, out);
     }
 }
@@ -1093,51 +1081,17 @@ fn rebuild_node(
 }
 
 fn sync_node_children(node: &mut XmlNode) {
-    node.children = node
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            XmlItem::Node(child) => Some(child.clone()),
-            _ => None,
-        })
-        .collect();
-    node.text = node
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            XmlItem::Text(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("");
-}
-
-fn sync_node_items_from_children(node: &mut XmlNode) {
-    let mut child_index = 0usize;
-    let mut new_items = Vec::with_capacity(node.items.len().max(node.children.len()));
+    node.children.clear();
+    node.text.clear();
     for item in &node.items {
-        match item {
-            XmlItem::Text(text) => new_items.push(XmlItem::Text(text.clone())),
-            XmlItem::Node(_) => {
-                if let Some(updated) = node.children.get(child_index) {
-                    new_items.push(XmlItem::Node(updated.clone()));
-                    child_index += 1;
-                }
-            }
+        if let XmlItem::Text(text) = item {
+            node.text.push_str(text);
         }
     }
-    while let Some(updated) = node.children.get(child_index) {
-        new_items.push(XmlItem::Node(updated.clone()));
-        child_index += 1;
-    }
-    node.items = new_items;
-    sync_node_children(node);
 }
 
 fn child_mut<'a>(node: &'a mut XmlNode, name: &str) -> Option<&'a mut XmlNode> {
-    node.children
-        .iter_mut()
-        .find(|child| child.local_name() == name || child.name == name)
+    node.child_mut(name)
 }
 
 #[allow(dead_code)]

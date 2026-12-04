@@ -56,6 +56,35 @@ impl SeriesKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChartGrouping {
+    Standard,
+    Stacked,
+    PercentStacked,
+}
+
+impl ChartGrouping {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Stacked => "stacked",
+            Self::PercentStacked => "percent_stacked",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value.to_ascii_lowercase().as_str() {
+            "stacked" => Self::Stacked,
+            "percentstacked" | "percent_stacked" => Self::PercentStacked,
+            _ => Self::Standard,
+        }
+    }
+
+    fn is_stacked(self) -> bool {
+        matches!(self, Self::Stacked | Self::PercentStacked)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct ChartSeries {
     name: String,
@@ -76,6 +105,9 @@ struct ChartSpec {
     series: Vec<ChartSeries>,
     show_value_labels: bool,
     show_category_labels: bool,
+    show_percent_labels: bool,
+    has_legend: bool,
+    grouping: ChartGrouping,
 }
 
 impl ChartSpec {
@@ -89,6 +121,9 @@ impl ChartSpec {
             series: Vec::new(),
             show_value_labels: false,
             show_category_labels: false,
+            show_percent_labels: false,
+            has_legend: true,
+            grouping: ChartGrouping::Standard,
         }
     }
 
@@ -195,6 +230,9 @@ fn encode_chart_spec(spec: &ChartSpec) -> String {
         format!("val_title={}", hex_encode(&spec.value_axis_title)),
         format!("show_values={}", if spec.show_value_labels { 1 } else { 0 }),
         format!("show_categories={}", if spec.show_category_labels { 1 } else { 0 }),
+        format!("show_percent={}", if spec.show_percent_labels { 1 } else { 0 }),
+        format!("has_legend={}", if spec.has_legend { 1 } else { 0 }),
+        format!("grouping={}", spec.grouping.as_str()),
         format!("categories={}", encode_strings(&spec.categories)),
     ];
     for series in &spec.series {
@@ -232,6 +270,9 @@ fn decode_chart_spec(input: &str) -> Option<ChartSpec> {
             "val_title" => spec.value_axis_title = hex_decode(value).unwrap_or_default(),
             "show_values" => spec.show_value_labels = value == "1",
             "show_categories" => spec.show_category_labels = value == "1",
+            "show_percent" => spec.show_percent_labels = value == "1",
+            "has_legend" => spec.has_legend = value == "1",
+            "grouping" => spec.grouping = ChartGrouping::from_str(value),
             "categories" => spec.categories = decode_strings(value).unwrap_or_default(),
             "series" => {
                 let parts = value.split('|').collect::<Vec<_>>();
@@ -319,7 +360,7 @@ fn collect_chart_refs(
             }
         }
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         collect_chart_refs(child, slide_rels, out);
     }
 }
@@ -330,7 +371,7 @@ fn extract_chart_rel_id(node: &XmlNode) -> Option<String> {
             return Some(rel_id.to_string());
         }
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         if let Some(rel_id) = extract_chart_rel_id(child) {
             return Some(rel_id);
         }
@@ -372,6 +413,12 @@ fn parse_chart_spec(chart_root: &XmlNode, frame_mm: (f32, f32, f32, f32), palett
 
     let mut spec = ChartSpec::new(frame_mm);
     spec.title = extract_text(chart.child("title"));
+    spec.has_legend = chart.child("legend").is_some();
+    let auto_title_deleted = chart
+        .child("autoTitleDeleted")
+        .and_then(|n| n.attr("val"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     spec.category_axis_title = first_non_empty(&[
         axis_title(plot_area, &["catAx"]),
         axis_title(plot_area, &["dateAx"]),
@@ -380,14 +427,15 @@ fn parse_chart_spec(chart_root: &XmlNode, frame_mm: (f32, f32, f32, f32), palett
     spec.value_axis_title = first_non_empty(&[axis_title(plot_area, &["valAx"])]);
     spec.show_value_labels = contains_flag(chart, "showVal");
     spec.show_category_labels = contains_flag(chart, "showCatName") || contains_flag(chart, "showLegendKey");
+    spec.show_percent_labels = contains_flag(chart, "showPercent");
 
-    for child in &plot_area.children {
+    for child in plot_area.child_nodes() {
         match child.local_name() {
-            "barChart" => parse_bar_chart(child, &mut spec, palette_offset),
-            "lineChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Line),
-            "areaChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Area),
+            "barChart" | "bar3DChart" => parse_bar_chart(child, &mut spec, palette_offset),
+            "lineChart" | "line3DChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Line),
+            "areaChart" | "area3DChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Area),
             "scatterChart" => parse_scatter_chart(child, &mut spec, palette_offset),
-            "pieChart" | "ofPieChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Pie),
+            "pieChart" | "pie3DChart" | "ofPieChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Pie),
             "doughnutChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Doughnut),
             "radarChart" => parse_simple_series(child, &mut spec, palette_offset, SeriesKind::Line),
             "bubbleChart" => parse_scatter_chart(child, &mut spec, palette_offset),
@@ -400,8 +448,8 @@ fn parse_chart_spec(chart_root: &XmlNode, frame_mm: (f32, f32, f32, f32), palett
         spec.categories = spec.axis_categories();
     }
 
-    if spec.title.trim().is_empty() {
-        if let Some(name) = spec.series.iter().map(|series| series.name.trim()).find(|name| !name.is_empty()) {
+    if spec.title.trim().is_empty() && !auto_title_deleted && spec.series.len() == 1 {
+        if let Some(name) = spec.series.first().map(|s| s.name.trim()).filter(|n| !n.is_empty()) {
             spec.title = name.to_string();
         }
     }
@@ -423,13 +471,23 @@ fn parse_bar_chart(node: &XmlNode, spec: &mut ChartSpec, palette_offset: usize) 
 }
 
 fn parse_simple_series(node: &XmlNode, spec: &mut ChartSpec, palette_offset: usize, kind: SeriesKind) {
+    if let Some(grouping) = node.child("grouping").and_then(|n| n.attr("val")) {
+        let parsed = ChartGrouping::from_str(grouping);
+        if parsed != ChartGrouping::Standard {
+            spec.grouping = parsed;
+        }
+    }
     let chart_show_values = contains_flag(node, "showVal");
     let chart_show_categories = contains_flag(node, "showCatName") || contains_flag(node, "showLegendKey");
+    let chart_show_percent = contains_flag(node, "showPercent");
     if chart_show_values {
         spec.show_value_labels = true;
     }
     if chart_show_categories {
         spec.show_category_labels = true;
+    }
+    if chart_show_percent {
+        spec.show_percent_labels = true;
     }
     for (series_index, ser) in node.children_named("ser").enumerate() {
         let name = series_name(ser);
@@ -452,6 +510,9 @@ fn parse_simple_series(node: &XmlNode, spec: &mut ChartSpec, palette_offset: usi
         }
         if contains_flag(ser, "showCatName") || contains_flag(ser, "showLegendKey") {
             spec.show_category_labels = true;
+        }
+        if contains_flag(ser, "showPercent") {
+            spec.show_percent_labels = true;
         }
     }
 }
@@ -498,7 +559,7 @@ fn contains_flag(node: &XmlNode, local_name: &str) -> bool {
         }
         return true;
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         if contains_flag(child, local_name) {
             return true;
         }
@@ -523,7 +584,7 @@ fn extract_text(node: Option<&XmlNode>) -> String {
                 out.push(text);
             }
         }
-        for child in &node.children {
+        for child in node.child_nodes() {
             walk(child, out);
         }
     }
@@ -606,7 +667,7 @@ fn find_cache_node<'a>(node: &'a XmlNode, names: &[&str]) -> Option<&'a XmlNode>
     if names.iter().any(|name| *name == node.local_name()) {
         return Some(node);
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         if let Some(found) = find_cache_node(child, names) {
             return Some(found);
         }
@@ -633,7 +694,7 @@ fn collect_pt_values(node: &XmlNode, out: &mut Vec<(usize, String)>) {
         }
         return;
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         collect_pt_values(child, out);
     }
 }
@@ -645,7 +706,7 @@ fn series_color(ser: &XmlNode, palette_index: usize) -> String {
                 return Some(format!("#{}", value.trim().trim_start_matches('#')));
             }
         }
-        for child in &node.children {
+        for child in node.child_nodes() {
             if let Some(value) = walk(child) {
                 return Some(value);
             }
@@ -656,6 +717,45 @@ fn series_color(ser: &XmlNode, palette_index: usize) -> String {
 }
 
 fn value_range(spec: &ChartSpec) -> Option<(f64, f64)> {
+    if spec.grouping == ChartGrouping::PercentStacked {
+        return Some((0.0, 100.0));
+    }
+    if spec.grouping == ChartGrouping::Stacked {
+        let count = spec
+            .series
+            .iter()
+            .map(|s| s.values.len())
+            .max()
+            .unwrap_or(0);
+        if count == 0 {
+            return None;
+        }
+        let mut min = 0.0_f64;
+        let mut max = 0.0_f64;
+        for idx in 0..count {
+            let mut pos_sum = 0.0_f64;
+            let mut neg_sum = 0.0_f64;
+            for series in &spec.series {
+                if let Some(&v) = series.values.get(idx) {
+                    if v >= 0.0 {
+                        pos_sum += v;
+                    } else {
+                        neg_sum += v;
+                    }
+                }
+            }
+            if pos_sum > max {
+                max = pos_sum;
+            }
+            if neg_sum < min {
+                min = neg_sum;
+            }
+        }
+        if (max - min).abs() < 1e-9 {
+            max = min + 1.0;
+        }
+        return Some((min, max));
+    }
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     for series in &spec.series {
@@ -678,6 +778,18 @@ fn value_range(spec: &ChartSpec) -> Option<(f64, f64)> {
         max = min + 1.0;
     }
     Some((min, max))
+}
+
+fn category_abs_totals(spec: &ChartSpec, count: usize) -> Vec<f64> {
+    let mut totals = vec![0.0_f64; count];
+    for series in &spec.series {
+        for (idx, &v) in series.values.iter().enumerate() {
+            if idx < count {
+                totals[idx] += v.abs();
+            }
+        }
+    }
+    totals
 }
 
 fn x_numeric_range(spec: &ChartSpec) -> Option<(f64, f64)> {
@@ -704,24 +816,58 @@ fn x_numeric_range(spec: &ChartSpec) -> Option<(f64, f64)> {
     Some((min, max))
 }
 
-fn axis_ticks(min: f64, max: f64) -> Vec<f64> {
-    let span = (max - min).max(1.0);
-    let raw_step = span / 6.0;
-    let step = nice_step(raw_step);
+fn axis_ticks_bounded(min: f64, max: f64, max_ticks: usize, percent: bool) -> (f64, f64, Vec<f64>) {
+    if percent {
+        let ticks = if max_ticks <= 4 {
+            vec![0.0, 25.0, 50.0, 75.0, 100.0]
+        } else {
+            vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+        };
+        return (0.0, 100.0, ticks);
+    }
+    let target_steps = max_ticks.clamp(2, 8) as f64;
+    let span = (max - min).max(1e-6);
+    let step = nice_step(span / target_steps);
     let start = (min / step).floor() * step;
-    // LibreOffice's chart engine extends the value axis one step past
-    // the rounded-up max so the last data point doesn't sit on the top
-    // gridline; mirror that so synthetic ticks line up with LO's output.
-    let end = (max / step).ceil() * step + step;
+    let mut end = (max / step).ceil() * step;
+    if (end - start).abs() < 1e-9 {
+        end = start + step;
+    }
     let mut out = Vec::new();
     let mut tick = start;
     let mut guard = 0;
-    while tick <= end + step * 0.5 && guard < 32 {
-        out.push(tick);
+    while tick <= end + step * 0.25 && guard < 16 {
+        let cleaned = if tick.abs() < step * 1e-9 { 0.0 } else { tick };
+        out.push(cleaned);
         tick += step;
         guard += 1;
     }
-    out
+    let axis_min = out.first().copied().unwrap_or(start);
+    let axis_max = out.last().copied().unwrap_or(end);
+    (axis_min, axis_max, out)
+}
+
+fn format_axis_tick(value: f64, percent: bool) -> String {
+    if percent {
+        format!("{}%", value.round() as i64)
+    } else {
+        format_tick(value)
+    }
+}
+
+fn format_cartesian_data_label(spec: &ChartSpec, categories: &[String], index: usize, value: f64) -> String {
+    let mut parts = Vec::new();
+    if spec.show_category_labels {
+        if let Some(cat) = categories.get(index) {
+            if !cat.is_empty() {
+                parts.push(cat.clone());
+            }
+        }
+    }
+    if spec.show_value_labels || parts.is_empty() {
+        parts.push(format_tick(value));
+    }
+    parts.join(" ")
 }
 
 fn nice_step(raw: f64) -> f64 {
@@ -1081,19 +1227,25 @@ fn render_chart_raster(image: &mut RasterImage, dpi: u32, spec: &ChartSpec) {
 }
 
 fn legend_width_pt(spec: &ChartSpec) -> f32 {
+    if !spec.has_legend {
+        return 0.0;
+    }
     let entries = legend_entries(spec);
     if entries.is_empty() {
         return 0.0;
     }
-    (spec.frame_mm.2 * 72.0 / 25.4 * 0.24).clamp(64.0, 120.0)
+    (spec.frame_mm.2 * 72.0 / 25.4 * 0.24).clamp(58.0, 110.0)
 }
 
 fn legend_width_px(spec: &ChartSpec, dpi: u32) -> i32 {
+    if !spec.has_legend {
+        return 0;
+    }
     let entries = legend_entries(spec);
     if entries.is_empty() {
         return 0;
     }
-    mm_to_px(spec.frame_mm.2 * 0.24, dpi).clamp(70, 140)
+    mm_to_px(spec.frame_mm.2 * 0.24, dpi).clamp(64, 130)
 }
 
 fn legend_entries(spec: &ChartSpec) -> Vec<(String, String)> {
@@ -1154,110 +1306,194 @@ fn render_raster_legend(image: &mut RasterImage, x: i32, y: i32, entries: &[(Str
 }
 
 fn render_pdf_cartesian(page: &mut PdfPage, x: f32, y: f32, w: f32, h: f32, title_h: f32, legend_w: f32, spec: &ChartSpec) {
+    let percent = spec.grouping == ChartGrouping::PercentStacked;
     let top_pad = if title_h > 0.0 { title_h + 6.0 } else { 8.0 };
-    let left_pad = 36.0;
-    let bottom_pad = if spec.category_axis_title.trim().is_empty() { 28.0 } else { 40.0 };
-    let right_pad = if legend_w > 0.0 { legend_w + 20.0 } else { 12.0 };
+    let left_pad = if percent { 34.0 } else { 32.0 };
+    let bottom_pad = if spec.category_axis_title.trim().is_empty() { 22.0 } else { 34.0 };
+    let right_pad = if legend_w > 0.0 { legend_w + 16.0 } else { 10.0 };
     let plot_x = x + left_pad;
     let plot_y = y + bottom_pad;
-    let plot_w = (w - left_pad - right_pad).max(50.0);
-    let plot_h = (h - top_pad - bottom_pad).max(30.0);
+    let plot_w = (w - left_pad - right_pad).max(40.0);
+    let plot_h = (h - top_pad - bottom_pad).max(26.0);
+    let tick_font = if h < 130.0 { 7.5 } else { 8.5 };
     page.rect_fill_rgb(plot_x, plot_y, plot_w, plot_h, 0.985, 0.985, 0.985);
     page.rect_stroke_rgb(plot_x, plot_y, plot_w, plot_h, 0.80, 0.80, 0.80);
     if title_h > 0.0 {
         let baseline = y + h - title_h + 2.0;
-        draw_pdf_centered(page, x + w / 2.0, baseline, 11.5, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
+        draw_pdf_centered(page, x + w / 2.0, baseline, 11.0, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
     }
-    let Some((min_val, max_val)) = value_range(spec) else {
+    let Some((raw_min, raw_max)) = value_range(spec) else {
         return;
     };
-    let ticks = axis_ticks(min_val, max_val);
+    let max_y_ticks = (plot_h / 16.0).floor().clamp(3.0, 6.0) as usize;
+    let (min_val, max_val, ticks) = axis_ticks_bounded(raw_min, raw_max, max_y_ticks, percent);
     let baseline = if min_val <= 0.0 && max_val >= 0.0 {
         0.0
     } else {
         min_val
     };
+    let mut last_tick_y = f32::NEG_INFINITY;
     for tick in &ticks {
-        let ratio = (*tick - min_val) / (max_val - min_val);
+        let ratio = ((*tick - min_val) / (max_val - min_val)).clamp(0.0, 1.0);
         let yy = plot_y + plot_h * ratio as f32;
         page.line_rgb(plot_x, yy, plot_x + plot_w, yy, 0.88, 0.88, 0.88);
-        draw_pdf_right(page, plot_x - 6.0, yy - 3.5, 8.5, PdfFont::Helvetica, &format_tick(*tick), (0.32, 0.32, 0.32));
+        if yy - last_tick_y >= tick_font + 2.5 {
+            draw_pdf_right(
+                page,
+                plot_x - 4.0,
+                yy - tick_font * 0.35,
+                tick_font,
+                PdfFont::Helvetica,
+                &format_axis_tick(*tick, percent),
+                (0.32, 0.32, 0.32),
+            );
+            last_tick_y = yy;
+        }
     }
     page.line_rgb(plot_x, plot_y, plot_x, plot_y + plot_h, 0.35, 0.35, 0.35);
-    let zero_ratio = (baseline - min_val) / (max_val - min_val);
+    let zero_ratio = ((baseline - min_val) / (max_val - min_val)).clamp(0.0, 1.0);
     let zero_y = plot_y + plot_h * zero_ratio as f32;
     page.line_rgb(plot_x, zero_y, plot_x + plot_w, zero_y, 0.35, 0.35, 0.35);
 
     let categories = spec.axis_categories();
-    let category_count = categories.len().max(spec.series.iter().map(|series| series.values.len()).max().unwrap_or(0));
+    let category_count = categories
+        .len()
+        .max(spec.series.iter().map(|series| series.values.len()).max().unwrap_or(0));
     if category_count == 0 {
         return;
     }
     let cluster_w = plot_w / category_count as f32;
+    let mut last_cat_right = f32::NEG_INFINITY;
     for (index, category) in categories.iter().enumerate() {
         let center_x = plot_x + cluster_w * (index as f32 + 0.5);
-        draw_pdf_centered(page, center_x, plot_y - 14.0, 8.5, PdfFont::Helvetica, category, (0.25, 0.25, 0.25));
+        let label_w = pdf_text_width(category, tick_font);
+        let left_edge = center_x - label_w / 2.0;
+        if left_edge >= last_cat_right + 3.0 {
+            draw_pdf_centered(
+                page,
+                center_x,
+                plot_y - 11.0,
+                tick_font,
+                PdfFont::Helvetica,
+                category,
+                (0.25, 0.25, 0.25),
+            );
+            last_cat_right = center_x + label_w / 2.0;
+        }
     }
     if !spec.category_axis_title.trim().is_empty() {
-        draw_pdf_centered(page, plot_x + plot_w / 2.0, y + 8.0, 9.5, PdfFont::HelveticaOblique, &spec.category_axis_title, (0.2, 0.2, 0.2));
+        draw_pdf_centered(page, plot_x + plot_w / 2.0, y + 6.0, 9.0, PdfFont::HelveticaOblique, &spec.category_axis_title, (0.2, 0.2, 0.2));
     }
     if !spec.value_axis_title.trim().is_empty() {
-        page.text_rgb(plot_x, y + h - top_pad + 1.0, 9.0, PdfFont::HelveticaOblique, &spec.value_axis_title, 0.2, 0.2, 0.2);
+        page.text_rgb(plot_x, y + h - top_pad + 1.0, 8.5, PdfFont::HelveticaOblique, &spec.value_axis_title, 0.2, 0.2, 0.2);
     }
 
-    let bar_series = spec
-        .series
-        .iter()
-        .filter(|series| matches!(series.kind, SeriesKind::Column))
-        .count()
-        .max(1);
+    let stacked = spec.grouping.is_stacked();
+    let totals = if percent {
+        category_abs_totals(spec, category_count)
+    } else {
+        Vec::new()
+    };
+    let mut pos_acc = vec![0.0_f64; category_count];
+    let mut neg_acc = vec![0.0_f64; category_count];
+    let mut prev_area_top: Vec<f32> = vec![zero_y; category_count];
+
+    let bar_series = if stacked {
+        1
+    } else {
+        spec.series
+            .iter()
+            .filter(|series| matches!(series.kind, SeriesKind::Column))
+            .count()
+            .max(1)
+    };
     let mut bar_slot = 0usize;
     for series in &spec.series {
         match series.kind {
             SeriesKind::Column => {
-                let bar_area = cluster_w * 0.76;
+                let bar_area = cluster_w * 0.72;
                 let bar_w = (bar_area / bar_series as f32).max(4.0);
                 let inset = (cluster_w - bar_area) / 2.0;
                 let rgb = pdf_color(&series.color);
-                for (index, value) in series.values.iter().enumerate() {
-                    let x0 = plot_x + cluster_w * index as f32 + inset + bar_w * bar_slot as f32;
-                    let y0 = plot_y + plot_h * ((*value - min_val) / (max_val - min_val)) as f32;
-                    let base_y = zero_y;
-                    let (rect_y, rect_h) = if y0 >= base_y {
-                        (base_y, (y0 - base_y).max(1.5))
+                for (index, raw_val) in series.values.iter().enumerate() {
+                    let val = if percent {
+                        let tot = totals.get(index).copied().unwrap_or(0.0);
+                        if tot > 0.0 { raw_val.abs() / tot * 100.0 } else { 0.0 }
                     } else {
-                        (y0, (base_y - y0).max(1.5))
+                        *raw_val
                     };
-                    page.rect_fill_stroke_rgb(x0, rect_y, bar_w - 1.0, rect_h, rgb, (0.35, 0.35, 0.35));
-                    if spec.show_value_labels {
-                        let label_y = if y0 >= base_y { rect_y + rect_h + 4.0 } else { rect_y - 11.0 };
-                        draw_pdf_centered(page, x0 + (bar_w - 1.0) / 2.0, label_y, 8.5, PdfFont::Helvetica, &format_tick(*value), (0.15, 0.15, 0.15));
+                    let (v0, v1) = if stacked {
+                        if val >= 0.0 {
+                            let start = pos_acc[index];
+                            pos_acc[index] += val;
+                            (start, pos_acc[index])
+                        } else {
+                            let start = neg_acc[index];
+                            neg_acc[index] += val;
+                            (start, neg_acc[index])
+                        }
+                    } else {
+                        (baseline, val)
+                    };
+                    let x0 = plot_x + cluster_w * index as f32 + inset + bar_w * bar_slot as f32;
+                    let y0 = plot_y + plot_h * ((v0 - min_val) / (max_val - min_val)).clamp(0.0, 1.0) as f32;
+                    let y1 = plot_y + plot_h * ((v1 - min_val) / (max_val - min_val)).clamp(0.0, 1.0) as f32;
+                    let (rect_y, rect_h) = if y1 >= y0 {
+                        (y0, (y1 - y0).max(1.0))
+                    } else {
+                        (y1, (y0 - y1).max(1.0))
+                    };
+                    page.rect_fill_stroke_rgb(x0, rect_y, (bar_w - 1.0).max(2.0), rect_h, rgb, (0.35, 0.35, 0.35));
+                    if spec.show_value_labels || spec.show_category_labels {
+                        let label = format_cartesian_data_label(spec, &categories, index, *raw_val);
+                        let label_y = if y1 >= y0 { rect_y + rect_h + 3.0 } else { rect_y - 10.0 };
+                        draw_pdf_centered(page, x0 + (bar_w - 1.0) / 2.0, label_y, tick_font, PdfFont::Helvetica, &label, (0.15, 0.15, 0.15));
                     }
                 }
-                bar_slot += 1;
+                if !stacked {
+                    bar_slot += 1;
+                }
             }
             SeriesKind::Line | SeriesKind::Area => {
                 let rgb = pdf_color(&series.color);
                 let mut points = Vec::new();
-                for (index, value) in series.values.iter().enumerate() {
+                let mut lower_points = Vec::new();
+                for (index, raw_val) in series.values.iter().enumerate() {
+                    let val = if percent {
+                        let tot = totals.get(index).copied().unwrap_or(0.0);
+                        if tot > 0.0 { raw_val.abs() / tot * 100.0 } else { 0.0 }
+                    } else {
+                        *raw_val
+                    };
+                    let top_val = if stacked {
+                        pos_acc[index] += val;
+                        pos_acc[index]
+                    } else {
+                        val
+                    };
                     let cx = plot_x + cluster_w * (index as f32 + 0.5);
-                    let cy = plot_y + plot_h * ((*value - min_val) / (max_val - min_val)) as f32;
+                    let cy = plot_y + plot_h * ((top_val - min_val) / (max_val - min_val)).clamp(0.0, 1.0) as f32;
                     points.push((cx, cy));
+                    lower_points.push((cx, if stacked { prev_area_top[index] } else { zero_y }));
+                    if stacked && index < prev_area_top.len() {
+                        prev_area_top[index] = cy;
+                    }
                 }
                 if series.kind == SeriesKind::Area && points.len() >= 2 {
-                    let mut area = Vec::new();
-                    area.push((points[0].0, zero_y));
+                    let mut area = Vec::with_capacity(points.len() * 2);
                     area.extend(points.iter().copied());
-                    if let Some(last) = points.last() {
-                        area.push((last.0, zero_y));
-                    }
-                    render_pdf_polygon(page, &area, pdf_color_alpha(&series.color, 0.20), rgb);
+                    area.extend(lower_points.iter().rev().copied());
+                    let fill = if stacked { pdf_color_alpha(&series.color, 0.72) } else { pdf_color_alpha(&series.color, 0.25) };
+                    render_pdf_polygon(page, &area, fill, rgb);
                 }
                 render_pdf_polyline(page, &points, rgb);
-                for (point, value) in points.iter().zip(series.values.iter()) {
-                    page.ellipse_fill_stroke_rgb(point.0, point.1, 2.6, 2.6, rgb, rgb);
-                    if spec.show_value_labels {
-                        draw_pdf_centered(page, point.0, point.1 + 6.0, 8.2, PdfFont::Helvetica, &format_tick(*value), (0.15, 0.15, 0.15));
+                for (index, (point, raw_val)) in points.iter().zip(series.values.iter()).enumerate() {
+                    if series.kind == SeriesKind::Line {
+                        page.ellipse_fill_stroke_rgb(point.0, point.1, 2.4, 2.4, rgb, rgb);
+                    }
+                    if spec.show_value_labels || spec.show_category_labels {
+                        let label = format_cartesian_data_label(spec, &categories, index, *raw_val);
+                        draw_pdf_centered(page, point.0, point.1 + 5.0, tick_font, PdfFont::Helvetica, &label, (0.15, 0.15, 0.15));
                     }
                 }
             }
@@ -1266,178 +1502,238 @@ fn render_pdf_cartesian(page: &mut PdfPage, x: f32, y: f32, w: f32, h: f32, titl
     }
     let entries = legend_entries(spec);
     if legend_w > 0.0 {
-        render_pdf_legend(page, plot_x + plot_w + 10.0, plot_y + 14.0, legend_w - 14.0, plot_h - 8.0, &entries);
+        render_pdf_legend(page, plot_x + plot_w + 8.0, plot_y + 10.0, legend_w - 10.0, plot_h - 6.0, &entries);
     }
 }
 
 fn render_pdf_bar(page: &mut PdfPage, x: f32, y: f32, w: f32, h: f32, title_h: f32, legend_w: f32, spec: &ChartSpec) {
+    let percent = spec.grouping == ChartGrouping::PercentStacked;
     let top_pad = if title_h > 0.0 { title_h + 6.0 } else { 8.0 };
-    let left_pad = 56.0;
-    let bottom_pad = if spec.value_axis_title.trim().is_empty() { 28.0 } else { 40.0 };
-    let right_pad = if legend_w > 0.0 { legend_w + 22.0 } else { 16.0 };
+    let left_pad = 50.0;
+    let bottom_pad = if spec.value_axis_title.trim().is_empty() { 22.0 } else { 34.0 };
+    let right_pad = if legend_w > 0.0 { legend_w + 16.0 } else { 14.0 };
     let plot_x = x + left_pad;
     let plot_y = y + bottom_pad;
-    let plot_w = (w - left_pad - right_pad).max(50.0);
-    let plot_h = (h - top_pad - bottom_pad).max(30.0);
+    let plot_w = (w - left_pad - right_pad).max(40.0);
+    let plot_h = (h - top_pad - bottom_pad).max(26.0);
+    let tick_font = if h < 130.0 { 7.5 } else { 8.5 };
     page.rect_fill_rgb(plot_x, plot_y, plot_w, plot_h, 0.985, 0.985, 0.985);
     page.rect_stroke_rgb(plot_x, plot_y, plot_w, plot_h, 0.80, 0.80, 0.80);
     if title_h > 0.0 {
         let baseline = y + h - title_h + 2.0;
-        draw_pdf_centered(page, x + w / 2.0, baseline, 11.5, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
+        draw_pdf_centered(page, x + w / 2.0, baseline, 11.0, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
     }
-    let Some((min_val, max_val)) = value_range(spec) else {
+    let Some((raw_min, raw_max)) = value_range(spec) else {
         return;
     };
-    let ticks = axis_ticks(min_val, max_val);
+    let max_x_ticks = (plot_w / 32.0).floor().clamp(3.0, 6.0) as usize;
+    let (min_val, max_val, ticks) = axis_ticks_bounded(raw_min, raw_max, max_x_ticks, percent);
     let baseline = if min_val <= 0.0 && max_val >= 0.0 { 0.0 } else { min_val };
+    let mut last_tick_right = f32::NEG_INFINITY;
     for tick in &ticks {
-        let ratio = (*tick - min_val) / (max_val - min_val);
+        let ratio = ((*tick - min_val) / (max_val - min_val)).clamp(0.0, 1.0);
         let xx = plot_x + plot_w * ratio as f32;
         page.line_rgb(xx, plot_y, xx, plot_y + plot_h, 0.88, 0.88, 0.88);
-        draw_pdf_centered(page, xx, plot_y - 14.0, 8.5, PdfFont::Helvetica, &format_tick(*tick), (0.32, 0.32, 0.32));
+        let label = format_axis_tick(*tick, percent);
+        let label_w = pdf_text_width(&label, tick_font);
+        if xx - label_w / 2.0 >= last_tick_right + 4.0 {
+            draw_pdf_centered(page, xx, plot_y - 11.0, tick_font, PdfFont::Helvetica, &label, (0.32, 0.32, 0.32));
+            last_tick_right = xx + label_w / 2.0;
+        }
     }
     page.line_rgb(plot_x, plot_y, plot_x + plot_w, plot_y, 0.35, 0.35, 0.35);
-    let zero_ratio = (baseline - min_val) / (max_val - min_val);
+    let zero_ratio = ((baseline - min_val) / (max_val - min_val)).clamp(0.0, 1.0);
     let zero_x = plot_x + plot_w * zero_ratio as f32;
     page.line_rgb(zero_x, plot_y, zero_x, plot_y + plot_h, 0.35, 0.35, 0.35);
 
     let categories = spec.axis_categories();
-    let category_count = categories.len().max(spec.series.iter().map(|series| series.values.len()).max().unwrap_or(0));
+    let category_count = categories
+        .len()
+        .max(spec.series.iter().map(|series| series.values.len()).max().unwrap_or(0));
     if category_count == 0 {
         return;
     }
     let cluster_h = plot_h / category_count as f32;
     for (index, category) in categories.iter().enumerate() {
         let center_y = plot_y + plot_h - cluster_h * (index as f32 + 0.5);
-        draw_pdf_right(page, plot_x - 8.0, center_y - 3.0, 8.5, PdfFont::Helvetica, category, (0.25, 0.25, 0.25));
+        draw_pdf_right(page, plot_x - 6.0, center_y - tick_font * 0.35, tick_font, PdfFont::Helvetica, category, (0.25, 0.25, 0.25));
     }
     if !spec.category_axis_title.trim().is_empty() {
-        page.text_rgb(plot_x, y + h - top_pad + 1.0, 9.0, PdfFont::HelveticaOblique, &spec.category_axis_title, 0.2, 0.2, 0.2);
+        page.text_rgb(plot_x, y + h - top_pad + 1.0, 8.5, PdfFont::HelveticaOblique, &spec.category_axis_title, 0.2, 0.2, 0.2);
     }
     if !spec.value_axis_title.trim().is_empty() {
-        draw_pdf_centered(page, plot_x + plot_w / 2.0, y + 8.0, 9.5, PdfFont::HelveticaOblique, &spec.value_axis_title, (0.2, 0.2, 0.2));
+        draw_pdf_centered(page, plot_x + plot_w / 2.0, y + 6.0, 9.0, PdfFont::HelveticaOblique, &spec.value_axis_title, (0.2, 0.2, 0.2));
     }
 
-    let bar_series = spec.series.iter().filter(|series| series.kind == SeriesKind::Bar).count().max(1);
+    let stacked = spec.grouping.is_stacked();
+    let totals = if percent {
+        category_abs_totals(spec, category_count)
+    } else {
+        Vec::new()
+    };
+    let mut pos_acc = vec![0.0_f64; category_count];
+    let mut neg_acc = vec![0.0_f64; category_count];
+
+    let bar_series = if stacked {
+        1
+    } else {
+        spec.series.iter().filter(|series| series.kind == SeriesKind::Bar).count().max(1)
+    };
     let mut bar_slot = 0usize;
     for series in &spec.series {
         if series.kind != SeriesKind::Bar {
             continue;
         }
-        let bar_area = cluster_h * 0.76;
+        let bar_area = cluster_h * 0.72;
         let bar_h = (bar_area / bar_series as f32).max(4.0);
         let inset = (cluster_h - bar_area) / 2.0;
         let rgb = pdf_color(&series.color);
-        for (index, value) in series.values.iter().enumerate() {
-            let y0 = plot_y + plot_h - cluster_h * (index as f32 + 1.0) + inset + bar_h * bar_slot as f32;
-            let x1 = plot_x + plot_w * ((*value - min_val) / (max_val - min_val)) as f32;
-            let (rect_x, rect_w) = if x1 >= zero_x {
-                (zero_x, (x1 - zero_x).max(1.5))
+        for (index, raw_val) in series.values.iter().enumerate() {
+            let val = if percent {
+                let tot = totals.get(index).copied().unwrap_or(0.0);
+                if tot > 0.0 { raw_val.abs() / tot * 100.0 } else { 0.0 }
             } else {
-                (x1, (zero_x - x1).max(1.5))
+                *raw_val
             };
-            page.rect_fill_stroke_rgb(rect_x, y0, rect_w, bar_h - 1.0, rgb, (0.35, 0.35, 0.35));
-            if spec.show_value_labels {
-                page.text_rgb(rect_x + rect_w + 6.0, y0 + 1.0, 8.5, PdfFont::Helvetica, &format_tick(*value), 0.15, 0.15, 0.15);
+            let (v0, v1) = if stacked {
+                if val >= 0.0 {
+                    let start = pos_acc[index];
+                    pos_acc[index] += val;
+                    (start, pos_acc[index])
+                } else {
+                    let start = neg_acc[index];
+                    neg_acc[index] += val;
+                    (start, neg_acc[index])
+                }
+            } else {
+                (baseline, val)
+            };
+            let y0 = plot_y + plot_h - cluster_h * (index as f32 + 1.0) + inset + bar_h * bar_slot as f32;
+            let x0 = plot_x + plot_w * ((v0 - min_val) / (max_val - min_val)).clamp(0.0, 1.0) as f32;
+            let x1 = plot_x + plot_w * ((v1 - min_val) / (max_val - min_val)).clamp(0.0, 1.0) as f32;
+            let (rect_x, rect_w) = if x1 >= x0 {
+                (x0, (x1 - x0).max(1.0))
+            } else {
+                (x1, (x0 - x1).max(1.0))
+            };
+            page.rect_fill_stroke_rgb(rect_x, y0, rect_w, (bar_h - 1.0).max(2.0), rgb, (0.35, 0.35, 0.35));
+            if spec.show_value_labels || spec.show_category_labels {
+                let label = format_cartesian_data_label(spec, &categories, index, *raw_val);
+                page.text_rgb(rect_x + rect_w + 4.0, y0 + 1.0, tick_font, PdfFont::Helvetica, &label, 0.15, 0.15, 0.15);
             }
         }
-        bar_slot += 1;
+        if !stacked {
+            bar_slot += 1;
+        }
     }
     let entries = legend_entries(spec);
     if legend_w > 0.0 {
-        render_pdf_legend(page, plot_x + plot_w + 10.0, plot_y + 14.0, legend_w - 14.0, plot_h - 8.0, &entries);
+        render_pdf_legend(page, plot_x + plot_w + 8.0, plot_y + 10.0, legend_w - 10.0, plot_h - 6.0, &entries);
     }
 }
 
 fn render_pdf_scatter(page: &mut PdfPage, x: f32, y: f32, w: f32, h: f32, title_h: f32, legend_w: f32, spec: &ChartSpec) {
     let top_pad = if title_h > 0.0 { title_h + 6.0 } else { 8.0 };
-    let left_pad = 36.0;
-    let bottom_pad = if spec.category_axis_title.trim().is_empty() { 28.0 } else { 40.0 };
-    let right_pad = if legend_w > 0.0 { legend_w + 20.0 } else { 12.0 };
+    let left_pad = 32.0;
+    let bottom_pad = if spec.category_axis_title.trim().is_empty() { 22.0 } else { 34.0 };
+    let right_pad = if legend_w > 0.0 { legend_w + 16.0 } else { 10.0 };
     let plot_x = x + left_pad;
     let plot_y = y + bottom_pad;
-    let plot_w = (w - left_pad - right_pad).max(50.0);
-    let plot_h = (h - top_pad - bottom_pad).max(30.0);
+    let plot_w = (w - left_pad - right_pad).max(40.0);
+    let plot_h = (h - top_pad - bottom_pad).max(26.0);
+    let tick_font = if h < 130.0 { 7.5 } else { 8.5 };
     page.rect_fill_rgb(plot_x, plot_y, plot_w, plot_h, 0.985, 0.985, 0.985);
     page.rect_stroke_rgb(plot_x, plot_y, plot_w, plot_h, 0.80, 0.80, 0.80);
     if title_h > 0.0 {
         let baseline = y + h - title_h + 2.0;
-        draw_pdf_centered(page, x + w / 2.0, baseline, 11.5, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
+        draw_pdf_centered(page, x + w / 2.0, baseline, 11.0, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
     }
-    let Some((min_y, max_y)) = value_range(spec) else { return; };
-    let Some((min_x, max_x)) = x_numeric_range(spec) else { return; };
-    let y_ticks = axis_ticks(min_y, max_y);
-    let x_ticks = axis_ticks(min_x, max_x);
+    let Some((raw_min_y, raw_max_y)) = value_range(spec) else { return; };
+    let Some((raw_min_x, raw_max_x)) = x_numeric_range(spec) else { return; };
+    let max_y_ticks = (plot_h / 16.0).floor().clamp(3.0, 6.0) as usize;
+    let max_x_ticks = (plot_w / 32.0).floor().clamp(3.0, 6.0) as usize;
+    let (min_y, max_y, y_ticks) = axis_ticks_bounded(raw_min_y, raw_max_y, max_y_ticks, false);
+    let (min_x, max_x, x_ticks) = axis_ticks_bounded(raw_min_x, raw_max_x, max_x_ticks, false);
+    let mut last_y = f32::NEG_INFINITY;
     for tick in &y_ticks {
-        let ratio = (*tick - min_y) / (max_y - min_y);
+        let ratio = ((*tick - min_y) / (max_y - min_y)).clamp(0.0, 1.0);
         let yy = plot_y + plot_h * ratio as f32;
         page.line_rgb(plot_x, yy, plot_x + plot_w, yy, 0.88, 0.88, 0.88);
-        draw_pdf_right(page, plot_x - 6.0, yy - 3.5, 8.5, PdfFont::Helvetica, &format_tick(*tick), (0.32, 0.32, 0.32));
+        if yy - last_y >= tick_font + 2.5 {
+            draw_pdf_right(page, plot_x - 4.0, yy - tick_font * 0.35, tick_font, PdfFont::Helvetica, &format_tick(*tick), (0.32, 0.32, 0.32));
+            last_y = yy;
+        }
     }
+    let mut last_x_right = f32::NEG_INFINITY;
     for tick in &x_ticks {
-        let ratio = (*tick - min_x) / (max_x - min_x);
+        let ratio = ((*tick - min_x) / (max_x - min_x)).clamp(0.0, 1.0);
         let xx = plot_x + plot_w * ratio as f32;
         page.line_rgb(xx, plot_y, xx, plot_y + plot_h, 0.92, 0.92, 0.92);
-        draw_pdf_centered(page, xx, plot_y - 14.0, 8.5, PdfFont::Helvetica, &format_tick(*tick), (0.32, 0.32, 0.32));
+        let label = format_tick(*tick);
+        let label_w = pdf_text_width(&label, tick_font);
+        if xx - label_w / 2.0 >= last_x_right + 4.0 {
+            draw_pdf_centered(page, xx, plot_y - 11.0, tick_font, PdfFont::Helvetica, &label, (0.32, 0.32, 0.32));
+            last_x_right = xx + label_w / 2.0;
+        }
     }
     page.line_rgb(plot_x, plot_y, plot_x, plot_y + plot_h, 0.35, 0.35, 0.35);
     page.line_rgb(plot_x, plot_y, plot_x + plot_w, plot_y, 0.35, 0.35, 0.35);
     if !spec.category_axis_title.trim().is_empty() {
-        draw_pdf_centered(page, plot_x + plot_w / 2.0, y + 8.0, 9.5, PdfFont::HelveticaOblique, &spec.category_axis_title, (0.2, 0.2, 0.2));
+        draw_pdf_centered(page, plot_x + plot_w / 2.0, y + 6.0, 9.0, PdfFont::HelveticaOblique, &spec.category_axis_title, (0.2, 0.2, 0.2));
     }
     if !spec.value_axis_title.trim().is_empty() {
-        page.text_rgb(plot_x, y + h - top_pad + 1.0, 9.0, PdfFont::HelveticaOblique, &spec.value_axis_title, 0.2, 0.2, 0.2);
+        page.text_rgb(plot_x, y + h - top_pad + 1.0, 8.5, PdfFont::HelveticaOblique, &spec.value_axis_title, 0.2, 0.2, 0.2);
     }
     for series in &spec.series {
         let rgb = pdf_color(&series.color);
         for (x_value, y_value) in series.x_values.iter().zip(series.values.iter()) {
-            let px = plot_x + plot_w * ((*x_value - min_x) / (max_x - min_x)) as f32;
-            let py = plot_y + plot_h * ((*y_value - min_y) / (max_y - min_y)) as f32;
-            page.ellipse_fill_stroke_rgb(px, py, 3.2, 3.2, rgb, rgb);
+            let px = plot_x + plot_w * ((*x_value - min_x) / (max_x - min_x)).clamp(0.0, 1.0) as f32;
+            let py = plot_y + plot_h * ((*y_value - min_y) / (max_y - min_y)).clamp(0.0, 1.0) as f32;
+            page.ellipse_fill_stroke_rgb(px, py, 3.0, 3.0, rgb, rgb);
             if spec.show_value_labels {
-                page.text_rgb(px + 5.0, py + 4.0, 8.2, PdfFont::Helvetica, &format_tick(*y_value), 0.15, 0.15, 0.15);
+                page.text_rgb(px + 4.0, py + 3.0, tick_font, PdfFont::Helvetica, &format_tick(*y_value), 0.15, 0.15, 0.15);
             }
         }
     }
     let entries = legend_entries(spec);
     if legend_w > 0.0 {
-        render_pdf_legend(page, plot_x + plot_w + 10.0, plot_y + 14.0, legend_w - 14.0, plot_h - 8.0, &entries);
+        render_pdf_legend(page, plot_x + plot_w + 8.0, plot_y + 10.0, legend_w - 10.0, plot_h - 6.0, &entries);
     }
 }
 
 fn render_pdf_pie_like(page: &mut PdfPage, x: f32, y: f32, w: f32, h: f32, title_h: f32, legend_w: f32, spec: &ChartSpec, doughnut: bool) {
     let top_pad = if title_h > 0.0 { title_h + 6.0 } else { 8.0 };
-    let right_pad = if legend_w > 0.0 { legend_w + 18.0 } else { 12.0 };
-    let left_pad = 12.0;
-    let bottom_pad = 12.0;
+    let right_pad = if legend_w > 0.0 { legend_w + 14.0 } else { 10.0 };
+    let left_pad = 10.0;
+    let bottom_pad = 10.0;
     let plot_x = x + left_pad;
     let plot_y = y + bottom_pad;
     let plot_w = (w - left_pad - right_pad).max(40.0);
     let plot_h = (h - top_pad - bottom_pad).max(40.0);
     if title_h > 0.0 {
         let baseline = y + h - title_h + 2.0;
-        draw_pdf_centered(page, x + w / 2.0, baseline, 11.5, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
+        draw_pdf_centered(page, x + w / 2.0, baseline, 11.0, PdfFont::HelveticaBold, &spec.title, (0.1, 0.1, 0.1));
     }
     let Some(series) = spec.series.first() else { return; };
     let categories = if spec.categories.is_empty() { series.categories.clone() } else { spec.categories.clone() };
     let values = &series.values;
     let total: f64 = values.iter().copied().filter(|value| *value > 0.0).sum();
     if total <= 0.0 { return; }
-    let cx = plot_x + plot_w * 0.46;
+    let cx = plot_x + plot_w * 0.50;
     let cy = plot_y + plot_h * 0.50;
-    let radius = plot_w.min(plot_h) * 0.34;
+    let radius = plot_w.min(plot_h) * 0.36;
     let inner = if doughnut { radius * 0.48 } else { 0.0 };
-    let mut start = -PI / 2.0;
+    let mut start = PI / 2.0;
     for (index, value) in values.iter().enumerate() {
         if *value <= 0.0 { continue; }
         let sweep = (*value as f32 / total as f32) * PI * 2.0;
-        let end = start + sweep;
+        let end = start - sweep;
         let color = pdf_color(&slice_color(index, &series.color));
-        let points = wedge_points((cx, cy), radius, inner, start, end);
-        render_pdf_polygon(page, &points, color, (0.35, 0.35, 0.35));
-        if spec.show_value_labels || spec.show_category_labels {
-            let label_angle = start + sweep / 2.0;
-            let label_radius = if doughnut { radius * 1.10 } else { radius * 0.72 };
+        let points = wedge_points((cx, cy), radius, inner, end, start);
+        render_pdf_polygon(page, &points, color, (1.0, 1.0, 1.0));
+        if spec.show_value_labels || spec.show_category_labels || spec.show_percent_labels {
+            let label_angle = start - sweep / 2.0;
+            let label_radius = if doughnut { radius * 0.74 } else { radius * 0.68 };
             let lx = cx + label_radius * label_angle.cos();
             let ly = cy + label_radius * label_angle.sin();
             let mut label_parts = Vec::new();
@@ -1449,16 +1745,19 @@ fn render_pdf_pie_like(page: &mut PdfPage, x: f32, y: f32, w: f32, h: f32, title
             if spec.show_value_labels {
                 label_parts.push(format_tick(*value));
             }
+            if spec.show_percent_labels {
+                label_parts.push(format!("{}%", (*value / total * 100.0).round() as i64));
+            }
             if label_parts.is_empty() {
                 label_parts.push(format_tick(*value));
             }
-            page.text_rgb(lx, ly, 8.5, PdfFont::Helvetica, &label_parts.join(" "), 0.15, 0.15, 0.15);
+            draw_pdf_centered(page, lx, ly - 3.0, 8.5, PdfFont::Helvetica, &label_parts.join(" "), (0.12, 0.12, 0.12));
         }
         start = end;
     }
     let entries = legend_entries(spec);
     if legend_w > 0.0 {
-        render_pdf_legend(page, plot_x + plot_w + 10.0, plot_y + plot_h - 8.0, legend_w - 14.0, plot_h - 8.0, &entries);
+        render_pdf_legend(page, plot_x + plot_w + 8.0, plot_y + 10.0, legend_w - 10.0, plot_h - 6.0, &entries);
     }
 }
 
@@ -1477,14 +1776,15 @@ fn render_raster_cartesian(image: &mut RasterImage, x: i32, y: i32, w: i32, h: i
         let tx = x + w / 2 - image.measure_text(&spec.title, 12) / 2;
         image.draw_text(tx, y + 8, 12, Rgba::rgba(30, 30, 30, 255), &spec.title, true);
     }
-    let Some((min_val, max_val)) = value_range(spec) else { return; };
-    let ticks = axis_ticks(min_val, max_val);
+    let percent = spec.grouping == ChartGrouping::PercentStacked;
+    let Some((raw_min, raw_max)) = value_range(spec) else { return; };
+    let (min_val, max_val, ticks) = axis_ticks_bounded(raw_min, raw_max, 5, percent);
     let baseline = if min_val <= 0.0 && max_val >= 0.0 { 0.0 } else { min_val };
     for tick in &ticks {
-        let ratio = (*tick - min_val) / (max_val - min_val);
+        let ratio = ((*tick - min_val) / (max_val - min_val)).clamp(0.0, 1.0);
         let yy = plot_y + plot_h - (plot_h as f64 * ratio) as i32;
         image.draw_line(plot_x, yy, plot_x + plot_w, yy, 1, Rgba::rgba(228, 228, 228, 255));
-        let text = format_tick(*tick);
+        let text = format_axis_tick(*tick, percent);
         let tw = image.measure_text(&text, 10);
         image.draw_text(plot_x - tw - 6, yy - 4, 10, Rgba::rgba(80, 80, 80, 255), &text, false);
     }
@@ -1590,14 +1890,15 @@ fn render_raster_bar(image: &mut RasterImage, x: i32, y: i32, w: i32, h: i32, ti
         let tx = x + w / 2 - image.measure_text(&spec.title, 12) / 2;
         image.draw_text(tx, y + 8, 12, Rgba::rgba(30, 30, 30, 255), &spec.title, true);
     }
-    let Some((min_val, max_val)) = value_range(spec) else { return; };
-    let ticks = axis_ticks(min_val, max_val);
+    let percent = spec.grouping == ChartGrouping::PercentStacked;
+    let Some((raw_min, raw_max)) = value_range(spec) else { return; };
+    let (min_val, max_val, ticks) = axis_ticks_bounded(raw_min, raw_max, 5, percent);
     let baseline = if min_val <= 0.0 && max_val >= 0.0 { 0.0 } else { min_val };
     for tick in &ticks {
-        let ratio = (*tick - min_val) / (max_val - min_val);
+        let ratio = ((*tick - min_val) / (max_val - min_val)).clamp(0.0, 1.0);
         let xx = plot_x + (plot_w as f64 * ratio) as i32;
         image.draw_line(xx, plot_y, xx, plot_y + plot_h, 1, Rgba::rgba(228, 228, 228, 255));
-        let text = format_tick(*tick);
+        let text = format_axis_tick(*tick, percent);
         let tw = image.measure_text(&text, 10);
         image.draw_text(xx - tw / 2, plot_y + plot_h + 6, 10, Rgba::rgba(80, 80, 80, 255), &text, false);
     }
@@ -1662,12 +1963,12 @@ fn render_raster_scatter(image: &mut RasterImage, x: i32, y: i32, w: i32, h: i32
         let tx = x + w / 2 - image.measure_text(&spec.title, 12) / 2;
         image.draw_text(tx, y + 8, 12, Rgba::rgba(30, 30, 30, 255), &spec.title, true);
     }
-    let Some((min_y, max_y)) = value_range(spec) else { return; };
-    let Some((min_x, max_x)) = x_numeric_range(spec) else { return; };
-    let y_ticks = axis_ticks(min_y, max_y);
-    let x_ticks = axis_ticks(min_x, max_x);
+    let Some((raw_min_y, raw_max_y)) = value_range(spec) else { return; };
+    let Some((raw_min_x, raw_max_x)) = x_numeric_range(spec) else { return; };
+    let (min_y, max_y, y_ticks) = axis_ticks_bounded(raw_min_y, raw_max_y, 5, false);
+    let (min_x, max_x, x_ticks) = axis_ticks_bounded(raw_min_x, raw_max_x, 5, false);
     for tick in &y_ticks {
-        let ratio = (*tick - min_y) / (max_y - min_y);
+        let ratio = ((*tick - min_y) / (max_y - min_y)).clamp(0.0, 1.0);
         let yy = plot_y + plot_h - (plot_h as f64 * ratio) as i32;
         image.draw_line(plot_x, yy, plot_x + plot_w, yy, 1, Rgba::rgba(228, 228, 228, 255));
         let text = format_tick(*tick);
@@ -1675,7 +1976,7 @@ fn render_raster_scatter(image: &mut RasterImage, x: i32, y: i32, w: i32, h: i32
         image.draw_text(plot_x - tw - 6, yy - 4, 10, Rgba::rgba(80, 80, 80, 255), &text, false);
     }
     for tick in &x_ticks {
-        let ratio = (*tick - min_x) / (max_x - min_x);
+        let ratio = ((*tick - min_x) / (max_x - min_x)).clamp(0.0, 1.0);
         let xx = plot_x + (plot_w as f64 * ratio) as i32;
         image.draw_line(xx, plot_y, xx, plot_y + plot_h, 1, Rgba::rgba(234, 234, 234, 255));
         let text = format_tick(*tick);
@@ -1742,9 +2043,9 @@ fn render_raster_pie_like(image: &mut RasterImage, x: i32, y: i32, w: i32, h: i3
             .collect::<Vec<_>>();
         fill_raster_polygon(image, &points, color);
         stroke_raster_polygon(image, &points, 1, Rgba::rgba(60, 60, 60, 255));
-        if spec.show_value_labels || spec.show_category_labels {
+        if spec.show_value_labels || spec.show_category_labels || spec.show_percent_labels {
             let angle = start + sweep / 2.0;
-            let label_radius = if doughnut { radius as f32 * 1.10 } else { radius as f32 * 0.72 };
+            let label_radius = if doughnut { radius as f32 * 0.74 } else { radius as f32 * 0.68 };
             let lx = cx + (label_radius * angle.cos()).round() as i32;
             let ly = cy + (label_radius * angle.sin()).round() as i32;
             let mut label_parts = Vec::new();
@@ -1755,6 +2056,9 @@ fn render_raster_pie_like(image: &mut RasterImage, x: i32, y: i32, w: i32, h: i3
             }
             if spec.show_value_labels {
                 label_parts.push(format_tick(*value));
+            }
+            if spec.show_percent_labels {
+                label_parts.push(format!("{}%", (*value / total * 100.0).round() as i64));
             }
             if label_parts.is_empty() {
                 label_parts.push(format_tick(*value));
@@ -1815,6 +2119,9 @@ mod tests {
             }],
             show_value_labels: true,
             show_category_labels: false,
+            show_percent_labels: false,
+            has_legend: true,
+            grouping: ChartGrouping::Standard,
         };
         let row = spec_to_row(&spec);
         let decoded = row_to_spec(&row).expect("decode chart row");
@@ -1822,6 +2129,8 @@ mod tests {
         assert_eq!(decoded.series[0].values, vec![4.3, 2.4]);
         assert_eq!(decoded.category_axis_title, "Category");
         assert!(decoded.show_value_labels);
+        assert!(decoded.has_legend);
+        assert_eq!(decoded.grouping, ChartGrouping::Standard);
     }
 
     #[test]
@@ -1880,6 +2189,9 @@ mod tests {
             }],
             show_value_labels: true,
             show_category_labels: false,
+            show_percent_labels: false,
+            has_legend: false,
+            grouping: ChartGrouping::Standard,
         };
         let mut presentation = Presentation::new("Charts");
         presentation.slides.push(Slide {
@@ -1894,5 +2206,80 @@ mod tests {
         assert!(text.contains("(2.4) Tj"));
         assert!(text.contains("(Quarter) Tj"));
         assert!(text.contains("(Revenue) Tj"));
+    }
+
+    #[test]
+    fn parses_percent_stacked_bar_and_pie_percent_labels() {
+        let xml = r#"
+        <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+          <c:chart>
+            <c:autoTitleDeleted val="0"/>
+            <c:plotArea>
+              <c:barChart>
+                <c:barDir val="col"/>
+                <c:grouping val="percentStacked"/>
+                <c:ser>
+                  <c:tx><c:v>Series 1</c:v></c:tx>
+                  <c:cat><c:strLit><c:pt idx="0"><c:v>A</c:v></c:pt></c:strLit></c:cat>
+                  <c:val><c:numLit><c:pt idx="0"><c:v>25</c:v></c:pt></c:numLit></c:val>
+                </c:ser>
+                <c:ser>
+                  <c:tx><c:v>Series 2</c:v></c:tx>
+                  <c:cat><c:strLit><c:pt idx="0"><c:v>A</c:v></c:pt></c:strLit></c:cat>
+                  <c:val><c:numLit><c:pt idx="0"><c:v>75</c:v></c:pt></c:numLit></c:val>
+                </c:ser>
+              </c:barChart>
+            </c:plotArea>
+          </c:chart>
+        </c:chartSpace>
+        "#;
+        let root = parse_xml_document(xml).expect("chart xml");
+        let spec = parse_chart_spec(&root, (10.0, 10.0, 120.0, 80.0), 0);
+        assert_eq!(spec.grouping, ChartGrouping::PercentStacked);
+        assert!(!spec.has_legend);
+        assert!(spec.title.is_empty(), "multi-series untitled chart should not synthesize Series 1");
+        let mut pres = Presentation::new("Pct");
+        pres.slides.push(Slide {
+            name: "S1".to_string(),
+            elements: Vec::new(),
+            notes: Vec::new(),
+            chart_tokens: vec![spec_to_row(&spec)],
+        });
+        let pdf = to_pdf(&pres);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("(100%) Tj"), "expected 100% axis tick");
+        assert!(text.contains("(0%) Tj"), "expected 0% axis tick");
+
+        let pie_xml = r#"
+        <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+          <c:chart>
+            <c:plotArea>
+              <c:doughnutChart>
+                <c:ser>
+                  <c:cat><c:strLit><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strLit></c:cat>
+                  <c:val><c:numLit><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>30</c:v></c:pt></c:numLit></c:val>
+                  <c:dLbls><c:showPercent val="1"/></c:dLbls>
+                </c:ser>
+              </c:doughnutChart>
+            </c:plotArea>
+            <c:legend/>
+          </c:chart>
+        </c:chartSpace>
+        "#;
+        let pie_root = parse_xml_document(pie_xml).expect("pie xml");
+        let pie_spec = parse_chart_spec(&pie_root, (10.0, 10.0, 140.0, 100.0), 0);
+        assert!(pie_spec.show_percent_labels);
+        assert!(pie_spec.has_legend);
+        let mut pres2 = Presentation::new("Pie");
+        pres2.slides.push(Slide {
+            name: "S1".to_string(),
+            elements: Vec::new(),
+            notes: Vec::new(),
+            chart_tokens: vec![spec_to_row(&pie_spec)],
+        });
+        let pdf2 = to_pdf(&pres2);
+        let text2 = String::from_utf8_lossy(&pdf2);
+        assert!(text2.contains("(25%) Tj"), "expected 25% slice label");
+        assert!(text2.contains("(75%) Tj"), "expected 75% slice label");
     }
 }

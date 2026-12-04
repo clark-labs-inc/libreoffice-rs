@@ -36,20 +36,56 @@ impl XmlNode {
         })
     }
 
-    pub fn child(&self, name: &str) -> Option<&XmlNode> {
-        self.children
+    /// Iterate over element children in document order.
+    ///
+    /// Reads from [`Self::items`] (the canonical non-duplicated storage used by
+    /// [`parse_xml_document`]) and falls back to [`Self::children`] when a node
+    /// was constructed manually with only `children` populated.
+    pub fn child_nodes(&self) -> impl Iterator<Item = &XmlNode> {
+        let use_items = !self.items.is_empty();
+        let from_items = if use_items { &self.items[..] } else { &[] }
             .iter()
+            .filter_map(|item| match item {
+                XmlItem::Node(child) => Some(child),
+                XmlItem::Text(_) => None,
+            });
+        let from_children = if use_items { &[] } else { &self.children[..] }.iter();
+        from_items.chain(from_children)
+    }
+
+    /// Mutably iterate over element children in document order.
+    pub fn child_nodes_mut(&mut self) -> impl Iterator<Item = &mut XmlNode> {
+        let use_items = !self.items.is_empty();
+        let (items, children) = if use_items {
+            (&mut self.items[..], &mut [][..])
+        } else {
+            (&mut [][..], &mut self.children[..])
+        };
+        let from_items = items.iter_mut().filter_map(|item| match item {
+            XmlItem::Node(child) => Some(child),
+            XmlItem::Text(_) => None,
+        });
+        let from_children = children.iter_mut();
+        from_items.chain(from_children)
+    }
+
+    pub fn child(&self, name: &str) -> Option<&XmlNode> {
+        self.child_nodes()
+            .find(|child| child.local_name() == name || child.name == name)
+    }
+
+    pub fn child_mut(&mut self, name: &str) -> Option<&mut XmlNode> {
+        self.child_nodes_mut()
             .find(|child| child.local_name() == name || child.name == name)
     }
 
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a XmlNode> + 'a {
-        self.children
-            .iter()
+        self.child_nodes()
             .filter(move |child| child.local_name() == name || child.name == name)
     }
 
     pub fn descendants_named<'a>(&'a self, name: &'a str, out: &mut Vec<&'a XmlNode>) {
-        for child in &self.children {
+        for child in self.child_nodes() {
             if child.local_name() == name || child.name == name {
                 out.push(child);
             }
@@ -68,7 +104,7 @@ fn collect_text(node: &XmlNode, out: &mut String) {
     if !node.text.is_empty() {
         out.push_str(&node.text);
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         collect_text(child, out);
     }
 }
@@ -96,7 +132,7 @@ pub fn serialize_xml_node(node: &XmlNode, out: &mut String) {
         out.push(' ');
         out.push_str(key);
         out.push_str("=\"");
-        out.push_str(&xml_attr_escape(value));
+        xml_attr_escape_into(value, out);
         out.push('"');
     }
     if node.items.is_empty() {
@@ -106,7 +142,7 @@ pub fn serialize_xml_node(node: &XmlNode, out: &mut String) {
     out.push('>');
     for item in &node.items {
         match item {
-            XmlItem::Text(text) => out.push_str(&xml_text_escape(text)),
+            XmlItem::Text(text) => xml_text_escape_into(text, out),
             XmlItem::Node(child) => serialize_xml_node(child, out),
         }
     }
@@ -115,8 +151,11 @@ pub fn serialize_xml_node(node: &XmlNode, out: &mut String) {
     out.push('>');
 }
 
-fn xml_text_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+fn xml_text_escape_into(value: &str, out: &mut String) {
+    if !value.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+        out.push_str(value);
+        return;
+    }
     for ch in value.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -125,11 +164,16 @@ fn xml_text_escape(value: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 
-fn xml_attr_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+fn xml_attr_escape_into(value: &str, out: &mut String) {
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        out.push_str(value);
+        return;
+    }
     for ch in value.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -140,12 +184,11 @@ fn xml_attr_escape(value: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 
 pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
     let bytes = xml.as_bytes();
-    let mut stack: Vec<XmlNode> = Vec::new();
+    let mut stack: Vec<XmlNode> = Vec::with_capacity(16);
     let mut root: Option<XmlNode> = None;
     let mut index = 0usize;
 
@@ -158,11 +201,10 @@ pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
             }
             if bytes[index..].starts_with(b"<![CDATA[") {
                 let end = find_bytes(bytes, index + 9, b"]]>")?;
-                let text = String::from_utf8(bytes[index + 9..end].to_vec())
-                    .map_err(|err| LoError::Parse(format!("invalid cdata utf-8: {err}")))?;
+                let text = &xml[index + 9..end];
                 if let Some(current) = stack.last_mut() {
-                    current.text.push_str(&text);
-                    current.items.push(XmlItem::Text(text));
+                    current.text.push_str(text);
+                    current.items.push(XmlItem::Text(text.to_string()));
                 }
                 index = end + 3;
                 continue;
@@ -179,20 +221,17 @@ pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
             }
             if bytes[index..].starts_with(b"</") {
                 let end = find_byte(bytes, index + 2, b'>')?;
-                let name = String::from_utf8(bytes[index + 2..end].to_vec())
-                    .map_err(|err| LoError::Parse(format!("invalid closing tag name: {err}")))?;
+                let name = xml[index + 2..end].trim();
                 let node = stack.pop().ok_or_else(|| {
                     LoError::Parse("xml closing tag without opening tag".to_string())
                 })?;
-                if local_name(name.trim()) != node.local_name() {
+                if local_name(name) != node.local_name() {
                     return Err(LoError::Parse(format!(
                         "xml closing tag mismatch: expected {}, found {}",
-                        node.name,
-                        name.trim()
+                        node.name, name
                     )));
                 }
                 if let Some(parent) = stack.last_mut() {
-                    parent.children.push(node.clone());
                     parent.items.push(XmlItem::Node(node));
                 } else if root.is_none() {
                     root = Some(node);
@@ -204,15 +243,12 @@ pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
             }
 
             let end = find_tag_end(bytes, index + 1)?;
-            let raw = String::from_utf8(bytes[index + 1..end].to_vec())
-                .map_err(|err| LoError::Parse(format!("invalid tag utf-8: {err}")))?;
-            let self_closing = raw.trim_end().ends_with('/');
-            let raw = if self_closing {
-                raw.trim_end().trim_end_matches('/').trim_end().to_string()
-            } else {
-                raw
+            let raw = xml[index + 1..end].trim_end();
+            let (raw, self_closing) = match raw.strip_suffix('/') {
+                Some(stripped) => (stripped.trim_end(), true),
+                None => (raw, false),
             };
-            let (name, attributes) = parse_start_tag(&raw)?;
+            let (name, attributes) = parse_start_tag(raw)?;
             let node = XmlNode {
                 name,
                 attributes,
@@ -222,7 +258,6 @@ pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
             };
             if self_closing {
                 if let Some(parent) = stack.last_mut() {
-                    parent.children.push(node.clone());
                     parent.items.push(XmlItem::Node(node));
                 } else if root.is_none() {
                     root = Some(node);
@@ -235,13 +270,17 @@ pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
             index = end + 1;
         } else {
             let next = find_byte_optional(bytes, index, b'<').unwrap_or(bytes.len());
-            let raw_text = String::from_utf8(bytes[index..next].to_vec())
-                .map_err(|err| LoError::Parse(format!("invalid text utf-8: {err}")))?;
-            let decoded = decode_entities(&raw_text);
+            let raw_text = &xml[index..next];
             if let Some(current) = stack.last_mut() {
-                current.text.push_str(&decoded);
-                if !decoded.is_empty() {
-                    current.items.push(XmlItem::Text(decoded));
+                if raw_text.contains('&') {
+                    let decoded = decode_entities(raw_text);
+                    current.text.push_str(&decoded);
+                    if !decoded.is_empty() {
+                        current.items.push(XmlItem::Text(decoded));
+                    }
+                } else if !raw_text.is_empty() {
+                    current.text.push_str(raw_text);
+                    current.items.push(XmlItem::Text(raw_text.to_string()));
                 }
             }
             index = next;
@@ -250,7 +289,6 @@ pub fn parse_xml_document(xml: &str) -> Result<XmlNode> {
 
     while let Some(node) = stack.pop() {
         if let Some(parent) = stack.last_mut() {
-            parent.children.push(node.clone());
             parent.items.push(XmlItem::Node(node));
         } else if root.is_none() {
             root = Some(node);
@@ -298,62 +336,69 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Result<usize> {
 }
 
 fn parse_start_tag(raw: &str) -> Result<(String, BTreeMap<String, String>)> {
-    let mut chars = raw.chars().peekable();
-    let mut name = String::new();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            break;
-        }
-        name.push(ch);
-        chars.next();
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    while pos < len && !bytes[pos].is_ascii_whitespace() {
+        pos += 1;
     }
-    if name.is_empty() {
+    if pos == 0 {
         return Err(LoError::Parse("empty xml tag name".to_string()));
     }
-    while matches!(chars.peek(), Some(ch) if ch.is_whitespace()) {
-        chars.next();
-    }
+    let name = raw[..pos].to_string();
     let mut attrs = BTreeMap::new();
-    while chars.peek().is_some() {
-        let mut key = String::new();
-        while let Some(&ch) = chars.peek() {
-            if ch.is_whitespace() || ch == '=' {
-                break;
-            }
-            key.push(ch);
-            chars.next();
+    while pos < len {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
         }
-        while matches!(chars.peek(), Some(ch) if ch.is_whitespace()) {
-            chars.next();
+        if pos >= len {
+            break;
         }
-        if chars.next() != Some('=') {
+        let key_start = pos;
+        while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'=' {
+            pos += 1;
+        }
+        let key = &raw[key_start..pos];
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len || bytes[pos] != b'=' {
             return Err(LoError::Parse(format!("malformed xml attribute {key}")));
         }
-        while matches!(chars.peek(), Some(ch) if ch.is_whitespace()) {
-            chars.next();
+        pos += 1;
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
         }
-        let quote = chars
-            .next()
-            .ok_or_else(|| LoError::Parse("unexpected end of xml attribute".to_string()))?;
-        if quote != '\'' && quote != '"' {
+        if pos >= len {
+            return Err(LoError::Parse("unexpected end of xml attribute".to_string()));
+        }
+        let quote = bytes[pos];
+        if quote != b'\'' && quote != b'"' {
             return Err(LoError::Parse("xml attribute must be quoted".to_string()));
         }
-        let mut value = String::new();
-        for ch in chars.by_ref() {
-            if ch == quote {
-                break;
-            }
-            value.push(ch);
+        pos += 1;
+        let val_start = pos;
+        while pos < len && bytes[pos] != quote {
+            pos += 1;
         }
-        attrs.insert(key, decode_entities(&value));
-        while matches!(chars.peek(), Some(ch) if ch.is_whitespace()) {
-            chars.next();
+        let val_raw = &raw[val_start..pos];
+        if pos < len {
+            pos += 1;
         }
+        let val = if val_raw.contains('&') {
+            decode_entities(val_raw)
+        } else {
+            val_raw.to_string()
+        };
+        attrs.insert(key.to_string(), val);
     }
     Ok((name, attrs))
 }
 
 pub fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
     // Walk the input by char (not by byte) so multi-byte UTF-8 sequences
     // such as `æ` (U+00E6 → 0xC3 0xA6) round-trip correctly. The previous
     // implementation cast each byte to a `char`, which mojibake-d every

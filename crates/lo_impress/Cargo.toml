@@ -1,6 +1,6 @@
 [package]
 name = "lo_impress"
-version = "0.5.4"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,6 +10,6 @@ description = "Presentation slide deck builder with ODP export"
 readme = "README.md"
 
 [dependencies]
-lo_core = { path = "../lo_core", version = "0.5.5" }
-lo_odf = { path = "../lo_odf", version = "0.5.3" }
-lo_zip = { path = "../lo_zip", version = "0.5.3" }
+lo_core = { path = "../lo_core", version = "0.6.0" }
+lo_odf = { path = "../lo_odf", version = "0.6.0" }
+lo_zip = { path = "../lo_zip", version = "0.6.0" }

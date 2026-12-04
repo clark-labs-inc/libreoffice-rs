@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use lo_core::{
-    parse_xml_document, Block, Heading, Inline, ListBlock, ListItem, LoError, Paragraph, Result,
-    Table, TableCell, TableRow, TextDocument, XmlItem, XmlNode,
+    parse_xml_document, Alignment, Block, Heading, Inline, ListBlock, ListItem, LoError, Paragraph,
+    ParagraphStyle, Result, Table, TableCell, TableRow, TextDocument, TextStyle, XmlItem, XmlNode,
 };
 use lo_zip::{rels_path_for, resolve_part_target, ZipArchive};
 
@@ -21,17 +21,91 @@ use crate::{from_markdown, from_plain_text};
 struct SpanStyle {
     bold: bool,
     italic: bool,
+    underline: bool,
     code: bool,
+    caps: bool,
+    color: Option<String>,
+    background: Option<String>,
+    font_size_pt: Option<u16>,
+    font_family: Option<String>,
     link: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct StyleProps {
-    bold: bool,
-    italic: bool,
-    code: bool,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    code: Option<bool>,
+    caps: Option<bool>,
+    color: Option<String>,
+    background: Option<String>,
+    font_size_pt: Option<u16>,
+    font_family: Option<String>,
+    alignment: Option<Alignment>,
+    margin_top_mm: Option<u16>,
+    margin_bottom_mm: Option<u16>,
+    margin_left_mm: Option<u16>,
+    margin_right_mm: Option<u16>,
+    paragraph_background: Option<String>,
     heading_level: Option<u8>,
     page_break_before: bool,
+}
+
+impl StyleProps {
+    fn apply_over(&mut self, child: &StyleProps) {
+        if child.bold.is_some() {
+            self.bold = child.bold;
+        }
+        if child.italic.is_some() {
+            self.italic = child.italic;
+        }
+        if child.underline.is_some() {
+            self.underline = child.underline;
+        }
+        if child.code.is_some() {
+            self.code = child.code;
+        }
+        if child.caps.is_some() {
+            self.caps = child.caps;
+        }
+        if child.color.is_some() {
+            self.color = child.color.clone();
+        }
+        if child.background.is_some() {
+            self.background = child.background.clone();
+        }
+        if child.font_size_pt.is_some() {
+            self.font_size_pt = child.font_size_pt;
+        }
+        if child.font_family.is_some() {
+            self.font_family = child.font_family.clone();
+        }
+        if child.alignment.is_some() {
+            self.alignment = child.alignment.clone();
+        }
+        if child.margin_top_mm.is_some() {
+            self.margin_top_mm = child.margin_top_mm;
+        }
+        if child.margin_bottom_mm.is_some() {
+            self.margin_bottom_mm = child.margin_bottom_mm;
+        }
+        if child.margin_left_mm.is_some() {
+            self.margin_left_mm = child.margin_left_mm;
+        }
+        if child.margin_right_mm.is_some() {
+            self.margin_right_mm = child.margin_right_mm;
+        }
+        if child.paragraph_background.is_some() {
+            self.paragraph_background = child.paragraph_background.clone();
+        }
+        if child.heading_level.is_some() {
+            self.heading_level = child.heading_level;
+        }
+        if child.page_break_before {
+            self.page_break_before = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,9 +117,18 @@ struct StyledSpan {
 #[derive(Clone, Debug, Default)]
 struct ParagraphInfo {
     spans: Vec<StyledSpan>,
+    style: ParagraphStyle,
+    text_style: TextStyle,
     heading_level: Option<u8>,
     list_key: Option<String>,
     page_break: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DocxRelationships {
+    targets: BTreeMap<String, String>,
+    header_targets: Vec<String>,
+    footer_targets: Vec<String>,
 }
 
 /// Dispatch to the appropriate importer based on a format hint.
@@ -165,7 +248,8 @@ pub fn from_docx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<TextDoc
     let body = document
         .child("body")
         .ok_or_else(|| LoError::Parse("word/document.xml missing w:body".to_string()))?;
-    let relationships = parse_relationships(&zip, "word/document.xml")?;
+    let docx_rels = parse_docx_relationships(&zip, "word/document.xml")?;
+    let relationships = &docx_rels.targets;
     let styles = if zip.contains("word/styles.xml") {
         parse_docx_styles(&parse_xml_document(&zip.read_string("word/styles.xml")?)?)
     } else {
@@ -178,6 +262,7 @@ pub fn from_docx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<TextDoc
     // tokens to the head-to-head benchmark.
     let _ = title;
     let mut doc = TextDocument::new(String::new());
+    apply_docx_page_style(body, &mut doc);
     let numbering = parse_docx_numbering(&zip);
     let mut pending_list: Vec<ListItem> = Vec::new();
     let mut pending_list_ordered = false;
@@ -185,8 +270,8 @@ pub fn from_docx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<TextDoc
     // Pre-collect header/footer text via relationships so we can prepend
     // headers and append footers — the LibreOffice CLI emits them in plain
     // text exports and the quality benchmark scores us against that output.
-    let header_blocks = collect_docx_header_footer_blocks(&zip, &relationships, "header");
-    let footer_blocks = collect_docx_header_footer_blocks(&zip, &relationships, "footer");
+    let header_blocks = collect_docx_part_text_blocks(&zip, &docx_rels.header_targets);
+    let footer_blocks = collect_docx_part_text_blocks(&zip, &docx_rels.footer_targets);
     for line in header_blocks {
         doc.body.push(Block::Paragraph(Paragraph::plain(line)));
     }
@@ -197,13 +282,24 @@ pub fn from_docx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<TextDoc
         };
         match node.local_name() {
             "p" => {
-                let images = crate::docx_images::from_docx_node(node, &relationships, &zip);
-                let info = parse_docx_paragraph(node, &relationships, &styles);
+                let images = crate::docx_images::from_docx_node(node, relationships, &zip);
+                let info = parse_docx_paragraph(node, relationships, &styles);
                 if info.page_break && info.spans.iter().all(|span| span.text.trim().is_empty()) {
                     flush_list_with(&mut doc, &mut pending_list, pending_list_ordered);
                     doc.body.push(Block::PageBreak);
                 } else {
-                    let paragraph = build_paragraph(info.spans.clone());
+                    if info.page_break
+                        && !doc.body.is_empty()
+                        && !matches!(doc.body.last(), Some(Block::PageBreak))
+                    {
+                        flush_list_with(&mut doc, &mut pending_list, pending_list_ordered);
+                        doc.body.push(Block::PageBreak);
+                    }
+                    let paragraph = build_styled_paragraph(
+                        info.spans.clone(),
+                        info.style,
+                        info.text_style,
+                    );
                     let is_empty_text = paragraph.spans.is_empty()
                         || paragraph
                             .spans
@@ -241,9 +337,10 @@ pub fn from_docx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<TextDoc
             }
             "tbl" => {
                 flush_list_with(&mut doc, &mut pending_list, pending_list_ordered);
-                doc.body.push(Block::Table(parse_docx_table(node)));
+                doc.body
+                    .push(Block::Table(parse_docx_table(node, relationships, &styles)));
                 doc.body.extend(
-                    crate::docx_images::from_docx_node(node, &relationships, &zip)
+                    crate::docx_images::from_docx_node(node, relationships, &zip)
                         .into_iter()
                         .map(Block::Image),
                 );
@@ -288,40 +385,11 @@ pub fn from_docx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<TextDoc
     Ok(doc)
 }
 
-/// Walk every relationship of `word/document.xml` whose type ends in
-/// `header` or `footer`, parse the referenced part, and return a flat
-/// list of paragraph plain-text strings.
-fn collect_docx_header_footer_blocks(
-    zip: &ZipArchive,
-    relationships: &BTreeMap<String, String>,
-    kind: &str,
-) -> Vec<String> {
-    let rels_path = "word/_rels/document.xml.rels";
-    let rels_xml = match zip.read_string(rels_path) {
-        Ok(x) => x,
-        Err(_) => return Vec::new(),
-    };
-    let rels_root = match parse_xml_document(&rels_xml) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-    let mut targets: Vec<String> = Vec::new();
-    for rel in rels_root.children_named("Relationship") {
-        let ty = rel.attr("Type").unwrap_or("");
-        if !ty.ends_with(kind) {
-            continue;
-        }
-        if let Some(target) = rel.attr("Target") {
-            let resolved = resolve_part_target("word/document.xml", target);
-            if zip.contains(&resolved) {
-                targets.push(resolved);
-            }
-        }
-        let _ = relationships;
-    }
+/// Read the resolved header/footer XML parts and return their plain-text blocks.
+fn collect_docx_part_text_blocks(zip: &ZipArchive, targets: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for target in targets {
-        if let Ok(xml) = zip.read_string(&target) {
+        if let Ok(xml) = zip.read_string(target) {
             if let Ok(root) = parse_xml_document(&xml) {
                 let mut texts: Vec<String> = Vec::new();
                 collect_w_text_nodes(&root, &mut texts);
@@ -337,6 +405,45 @@ fn collect_docx_header_footer_blocks(
         }
     }
     out
+}
+
+fn apply_docx_page_style(body: &XmlNode, doc: &mut TextDocument) {
+    let sect_pr = body.child("sectPr").or_else(|| {
+        body.children_named("p")
+            .filter_map(|p| p.child("pPr").and_then(|ppr| ppr.child("sectPr")))
+            .last()
+    });
+    let Some(sect_pr) = sect_pr else {
+        return;
+    };
+    if let Some(pg_sz) = sect_pr.child("pgSz") {
+        if let (Some(w), Some(h)) = (
+            pg_sz.attr("w").and_then(|v| v.parse::<f32>().ok()),
+            pg_sz.attr("h").and_then(|v| v.parse::<f32>().ok()),
+        ) {
+            let w_mm = twips_to_mm(w).round() as u16;
+            let h_mm = twips_to_mm(h).round() as u16;
+            if (80..=600).contains(&w_mm) && (80..=600).contains(&h_mm) {
+                doc.page_style.width_mm = w_mm;
+                doc.page_style.height_mm = h_mm;
+            }
+        }
+    }
+    if let Some(pg_mar) = sect_pr.child("pgMar") {
+        let vals: Vec<f32> = ["left", "right", "top", "bottom"]
+            .iter()
+            .filter_map(|attr| pg_mar.attr(attr).and_then(|v| v.parse::<f32>().ok()))
+            .map(twips_to_mm)
+            .collect();
+        if !vals.is_empty() {
+            let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+            doc.page_style.margin_mm = (avg.round() as u16).clamp(10, 40);
+        }
+    }
+}
+
+fn twips_to_mm(twips: f32) -> f32 {
+    twips * 25.4 / 1440.0
 }
 
 /// Walk the document body and replace the per-run footnote / endnote
@@ -441,7 +548,7 @@ fn collect_w_text_nodes(node: &XmlNode, out: &mut Vec<String>) {
     if node.local_name() == "t" {
         out.push(node.text_content());
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         collect_w_text_nodes(child, out);
     }
 }
@@ -553,18 +660,59 @@ fn normalize_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
 }
 
 fn build_paragraph(spans: Vec<StyledSpan>) -> Paragraph {
+    build_styled_paragraph(spans, ParagraphStyle::default(), TextStyle::default())
+}
+
+fn build_styled_paragraph(
+    spans: Vec<StyledSpan>,
+    style: ParagraphStyle,
+    text_style: TextStyle,
+) -> Paragraph {
     let normalized = normalize_spans(spans);
-    let mut inlines: Vec<Inline> = Vec::new();
+    let mut inlines: Vec<Inline> = Vec::with_capacity(normalized.len());
     for span in normalized {
         inlines.push(span_to_inline(span));
     }
     Paragraph {
+        style,
+        text_style,
         spans: inlines,
-        ..Paragraph::default()
     }
 }
 
 fn span_to_inline(span: StyledSpan) -> Inline {
+    let has_rich = span.style.underline
+        || span.style.color.is_some()
+        || span.style.background.is_some()
+        || span.style.font_size_pt.is_some()
+        || span.style.font_family.is_some()
+        || (span.style.bold && span.style.italic);
+    if has_rich {
+        let font_family = if span.style.code {
+            "Courier".to_string()
+        } else {
+            span.style.font_family.unwrap_or_default()
+        };
+        return Inline::Styled {
+            text: span.text,
+            style: TextStyle {
+                font_family,
+                font_size_pt: span.style.font_size_pt.unwrap_or(0),
+                bold: span.style.bold,
+                italic: span.style.italic,
+                underline: span.style.underline || span.style.link.is_some(),
+                color: span.style.color.unwrap_or_else(|| {
+                    if span.style.link.is_some() {
+                        "#1940A6".to_string()
+                    } else {
+                        String::new()
+                    }
+                }),
+                background: span.style.background.unwrap_or_default(),
+            },
+            url: span.style.link,
+        };
+    }
     if let Some(url) = span.style.link {
         return Inline::Link {
             label: span.text,
@@ -596,34 +744,66 @@ fn inline_text(inline: &Inline) -> &str {
 // DOCX parsing
 // ---------------------------------------------------------------------------
 
-fn parse_relationships(zip: &ZipArchive, part: &str) -> Result<BTreeMap<String, String>> {
+fn parse_docx_relationships(zip: &ZipArchive, part: &str) -> Result<DocxRelationships> {
     let rels_path = rels_path_for(part);
     if !zip.contains(&rels_path) {
-        return Ok(BTreeMap::new());
+        return Ok(DocxRelationships::default());
     }
     let rels = parse_xml_document(&zip.read_string(&rels_path)?)?;
-    let mut map = BTreeMap::new();
+    let mut out = DocxRelationships::default();
     for rel in rels.children_named("Relationship") {
+        let Some(target) = rel.attr("Target") else {
+            continue;
+        };
+        let resolved = if rel.attr("TargetMode") == Some("External") {
+            target.to_string()
+        } else {
+            resolve_part_target(part, target)
+        };
         if let Some(id) = rel.attr("Id") {
-            if let Some(target) = rel.attr("Target") {
-                let resolved = if rel.attr("TargetMode") == Some("External") {
-                    target.to_string()
-                } else {
-                    resolve_part_target(part, target)
-                };
-                map.insert(id.to_string(), resolved);
-            }
+            out.targets.insert(id.to_string(), resolved.clone());
+        }
+        let ty = rel.attr("Type").unwrap_or("");
+        if ty.ends_with("header") && zip.contains(&resolved) {
+            out.header_targets.push(resolved);
+        } else if ty.ends_with("footer") && zip.contains(&resolved) {
+            out.footer_targets.push(resolved);
         }
     }
-    Ok(map)
+    Ok(out)
 }
 
 fn parse_docx_styles(root: &XmlNode) -> BTreeMap<String, StyleProps> {
-    let mut styles = BTreeMap::new();
+    let mut doc_defaults = StyleProps::default();
+    if let Some(defaults) = root.child("docDefaults") {
+        if let Some(rpr) = defaults.child("rPrDefault").and_then(|n| n.child("rPr")) {
+            apply_docx_run_properties(rpr, &mut doc_defaults);
+        }
+        if let Some(ppr) = defaults.child("pPrDefault").and_then(|n| n.child("pPr")) {
+            apply_docx_paragraph_properties(ppr, &mut doc_defaults);
+        }
+    }
+
+    struct RawStyle {
+        props: StyleProps,
+        based_on: Option<String>,
+        is_paragraph: bool,
+        is_default: bool,
+    }
+
+    let mut raw: BTreeMap<String, RawStyle> = BTreeMap::new();
     for style in root.children_named("style") {
         let Some(style_id) = style.attr("styleId").or_else(|| style.attr("w:styleId")) else {
             continue;
         };
+        let style_type = style.attr("type").unwrap_or("paragraph");
+        let is_paragraph = style_type == "paragraph";
+        let is_default = matches!(style.attr("default"), Some("1" | "true" | "on"));
+        let based_on = style
+            .child("basedOn")
+            .and_then(|n| n.attr("val"))
+            .map(str::to_string);
+
         let mut props = StyleProps::default();
         if let Some(level) = extract_heading_level(style_id) {
             props.heading_level = Some(level);
@@ -634,23 +814,59 @@ fn parse_docx_styles(root: &XmlNode) -> BTreeMap<String, StyleProps> {
             }
         }
         if let Some(ppr) = style.child("pPr") {
-            if let Some(level) = ppr
-                .child("outlineLvl")
-                .and_then(|node| node.attr("val"))
-                .and_then(|value| value.parse::<u8>().ok())
-            {
-                props.heading_level = Some(level.saturating_add(1).clamp(1, 6));
-            }
-            if ppr.child("pageBreakBefore").is_some() {
-                props.page_break_before = true;
-            }
+            apply_docx_paragraph_properties(ppr, &mut props);
         }
         if let Some(rpr) = style.child("rPr") {
             apply_docx_run_properties(rpr, &mut props);
         }
-        styles.insert(style_id.to_string(), props);
+        raw.insert(
+            style_id.to_string(),
+            RawStyle {
+                props,
+                based_on,
+                is_paragraph,
+                is_default,
+            },
+        );
     }
-    styles
+
+    let mut resolved = BTreeMap::new();
+    let mut default_para_style_id: Option<String> = None;
+    for (id, entry) in &raw {
+        if entry.is_paragraph && entry.is_default {
+            default_para_style_id = Some(id.clone());
+        }
+        // Build inheritance chain from root ancestor down to this style.
+        let mut chain: Vec<&str> = Vec::new();
+        let mut cur = Some(id.as_str());
+        while let Some(cid) = cur {
+            if chain.len() >= 16 || chain.contains(&cid) {
+                break;
+            }
+            chain.push(cid);
+            cur = raw.get(cid).and_then(|s| s.based_on.as_deref());
+        }
+        let mut effective = if entry.is_paragraph {
+            doc_defaults.clone()
+        } else {
+            StyleProps::default()
+        };
+        for cid in chain.into_iter().rev() {
+            if let Some(s) = raw.get(cid) {
+                effective.apply_over(&s.props);
+            }
+        }
+        resolved.insert(id.clone(), effective);
+    }
+    // Expose resolved default paragraph style under a sentinel key so
+    // unstyled paragraphs still inherit `Normal` / `docDefaults`.
+    let default_props = default_para_style_id
+        .as_deref()
+        .and_then(|id| resolved.get(id).cloned())
+        .or_else(|| resolved.get("Normal").cloned())
+        .unwrap_or(doc_defaults);
+    resolved.insert("__default_paragraph__".to_string(), default_props);
+    resolved
 }
 
 fn extract_heading_level(name: &str) -> Option<u8> {
@@ -680,7 +896,10 @@ fn parse_docx_paragraph(
     styles: &BTreeMap<String, StyleProps>,
 ) -> ParagraphInfo {
     let mut info = ParagraphInfo::default();
-    let mut base = StyleProps::default();
+    let mut base = styles
+        .get("__default_paragraph__")
+        .cloned()
+        .unwrap_or_default();
     if let Some(ppr) = node.child("pPr") {
         if let Some(style_id) = ppr.child("pStyle").and_then(|value| value.attr("val")) {
             if let Some(style) = styles.get(style_id) {
@@ -695,26 +914,42 @@ fn parse_docx_paragraph(
                 info.list_key = Some(style_id.to_string());
             }
         }
-        if let Some(level) = ppr
-            .child("outlineLvl")
-            .and_then(|value| value.attr("val"))
-            .and_then(|value| value.parse::<u8>().ok())
-        {
-            info.heading_level = Some(level.saturating_add(1).clamp(1, 6));
+        apply_docx_paragraph_properties(ppr, &mut base);
+        if let Some(level) = base.heading_level {
+            info.heading_level = Some(level);
+        }
+        if base.page_break_before {
+            info.page_break = true;
         }
         if let Some(num_id) = ppr
             .child("numPr")
             .and_then(|numpr| numpr.child("numId"))
             .and_then(|num_id| num_id.attr("val"))
         {
-            info.list_key = Some(num_id.to_string());
-        }
-        if ppr.child("pageBreakBefore").is_some() {
-            info.page_break = true;
+            if num_id != "0" {
+                info.list_key = Some(num_id.to_string());
+            }
         }
     }
 
-    walk_paragraph_items(&node.items, &base, None, relationships, &mut info);
+    info.style = ParagraphStyle {
+        alignment: base.alignment.clone().unwrap_or_default(),
+        margin_top_mm: base.margin_top_mm.unwrap_or(0),
+        margin_bottom_mm: base.margin_bottom_mm.unwrap_or(0),
+        margin_left_mm: base.margin_left_mm.unwrap_or(0),
+        margin_right_mm: base.margin_right_mm.unwrap_or(0),
+    };
+    info.text_style = TextStyle {
+        font_family: base.font_family.clone().unwrap_or_default(),
+        font_size_pt: base.font_size_pt.unwrap_or(0),
+        bold: false,
+        italic: false,
+        underline: false,
+        color: base.color.clone().unwrap_or_default(),
+        background: base.paragraph_background.clone().unwrap_or_default(),
+    };
+
+    walk_paragraph_items(&node.items, &base, None, relationships, styles, &mut info);
     info
 }
 
@@ -723,6 +958,7 @@ fn walk_paragraph_items(
     base: &StyleProps,
     hyperlink: Option<String>,
     relationships: &BTreeMap<String, String>,
+    styles: &BTreeMap<String, StyleProps>,
     info: &mut ParagraphInfo,
 ) {
     for item in items {
@@ -734,7 +970,7 @@ fn walk_paragraph_items(
                 if run_has_page_break(child) {
                     info.page_break = true;
                 }
-                if let Some(span) = parse_docx_run(child, base, hyperlink.clone()) {
+                if let Some(span) = parse_docx_run(child, base, hyperlink.clone(), styles) {
                     info.spans.push(span);
                 }
             }
@@ -745,15 +981,30 @@ fn walk_paragraph_items(
                     .and_then(|id| relationships.get(id))
                     .cloned()
                     .or_else(|| child.attr("anchor").map(|anchor| format!("#{anchor}")));
-                walk_paragraph_items(&child.items, base, href, relationships, info);
+                walk_paragraph_items(&child.items, base, href, relationships, styles, info);
             }
             "fldSimple" => {
-                walk_paragraph_items(&child.items, base, hyperlink.clone(), relationships, info);
+                walk_paragraph_items(
+                    &child.items,
+                    base,
+                    hyperlink.clone(),
+                    relationships,
+                    styles,
+                    info,
+                );
             }
             // Track-changes wrappers — descend so we don't lose the
             // <w:r> children that hold the actual deleted/inserted text.
-            "ins" | "del" | "moveTo" | "moveFrom" | "smartTag" | "customXml" | "sdt" | "sdtContent" => {
-                walk_paragraph_items(&child.items, base, hyperlink.clone(), relationships, info);
+            "ins" | "del" | "moveTo" | "moveFrom" | "smartTag" | "customXml" | "sdt"
+            | "sdtContent" => {
+                walk_paragraph_items(
+                    &child.items,
+                    base,
+                    hyperlink.clone(),
+                    relationships,
+                    styles,
+                    info,
+                );
             }
             _ => {}
         }
@@ -769,20 +1020,35 @@ fn parse_docx_run(
     run: &XmlNode,
     base: &StyleProps,
     hyperlink: Option<String>,
+    styles: &BTreeMap<String, StyleProps>,
 ) -> Option<StyledSpan> {
-    let mut style = SpanStyle {
-        bold: base.bold,
-        italic: base.italic,
-        code: base.code,
+    let mut effective = base.clone();
+    if let Some(rpr) = run.child("rPr") {
+        if let Some(char_style_id) = rpr.child("rStyle").and_then(|n| n.attr("val")) {
+            if let Some(char_style) = styles.get(char_style_id) {
+                effective.apply_over(char_style);
+            }
+        }
+        apply_docx_run_properties(rpr, &mut effective);
+    }
+    let style = SpanStyle {
+        bold: effective.bold.unwrap_or(false),
+        italic: effective.italic.unwrap_or(false),
+        underline: effective.underline.unwrap_or(false),
+        code: effective.code.unwrap_or(false),
+        caps: effective.caps.unwrap_or(false),
+        color: effective
+            .color
+            .filter(|c| !c.is_empty() && Some(c.as_str()) != base.color.as_deref()),
+        background: effective.background.filter(|c| !c.is_empty()),
+        font_size_pt: effective
+            .font_size_pt
+            .filter(|&sz| sz > 0 && sz != base.font_size_pt.unwrap_or(0)),
+        font_family: effective
+            .font_family
+            .filter(|f| !f.is_empty() && Some(f.as_str()) != base.font_family.as_deref()),
         link: hyperlink,
     };
-    if let Some(rpr) = run.child("rPr") {
-        let mut props = StyleProps::default();
-        apply_docx_run_properties(rpr, &mut props);
-        style.bold |= props.bold;
-        style.italic |= props.italic;
-        style.code |= props.code;
-    }
     let mut text = String::new();
     for item in &run.items {
         let XmlItem::Node(child) = item else {
@@ -805,30 +1071,178 @@ fn parse_docx_run(
         }
     }
     if text.is_empty() {
-        None
-    } else {
-        Some(StyledSpan { text, style })
+        return None;
+    }
+    if style.caps {
+        text = text.to_uppercase();
+    }
+    Some(StyledSpan { text, style })
+}
+
+fn parse_ooxml_toggle(node: &XmlNode) -> bool {
+    match node.attr("val") {
+        None => true,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"),
     }
 }
 
-fn apply_docx_run_properties(rpr: &XmlNode, props: &mut StyleProps) {
-    if rpr.child("b").is_some() {
-        props.bold = true;
+fn normalize_ooxml_hex_color(val: &str) -> Option<String> {
+    let trimmed = val.trim().trim_start_matches('#');
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
+        return None;
     }
-    if rpr.child("i").is_some() {
-        props.italic = true;
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{trimmed}"))
+    } else {
+        None
     }
-    if let Some(fonts) = rpr.child("rFonts") {
-        if let Some(ascii) = fonts.attr("ascii").or_else(|| fonts.attr("hAnsi")) {
-            let lower = ascii.to_ascii_lowercase();
-            if lower.contains("courier") || lower.contains("consola") || lower.contains("mono") {
-                props.code = true;
+}
+
+fn ooxml_highlight_hex(val: &str) -> Option<String> {
+    match val.to_ascii_lowercase().as_str() {
+        "yellow" => Some("#FFFF00".to_string()),
+        "green" => Some("#00FF00".to_string()),
+        "cyan" => Some("#00FFFF".to_string()),
+        "magenta" => Some("#FF00FF".to_string()),
+        "blue" => Some("#0000FF".to_string()),
+        "red" => Some("#FF0000".to_string()),
+        "darkblue" => Some("#000080".to_string()),
+        "darkcyan" => Some("#008080".to_string()),
+        "darkgreen" => Some("#008000".to_string()),
+        "darkmagenta" => Some("#800080".to_string()),
+        "darkred" => Some("#800000".to_string()),
+        "darkyellow" => Some("#808000".to_string()),
+        "darkgray" => Some("#808080".to_string()),
+        "lightgray" => Some("#C0C0C0".to_string()),
+        "black" => Some("#000000".to_string()),
+        "white" => Some("#FFFFFF".to_string()),
+        "none" => Some(String::new()),
+        _ => normalize_ooxml_hex_color(val),
+    }
+}
+
+fn apply_docx_paragraph_properties(ppr: &XmlNode, props: &mut StyleProps) {
+    if let Some(level) = ppr
+        .child("outlineLvl")
+        .and_then(|node| node.attr("val"))
+        .and_then(|value| value.parse::<u8>().ok())
+    {
+        if level < 9 {
+            props.heading_level = Some(level.saturating_add(1).clamp(1, 6));
+        }
+    }
+    if let Some(pb) = ppr.child("pageBreakBefore") {
+        props.page_break_before = parse_ooxml_toggle(pb);
+    }
+    if let Some(jc) = ppr.child("jc").and_then(|n| n.attr("val")) {
+        props.alignment = match jc.to_ascii_lowercase().as_str() {
+            "center" => Some(Alignment::Center),
+            "right" | "end" => Some(Alignment::End),
+            "both" | "distribute" => Some(Alignment::Justify),
+            "left" | "start" => Some(Alignment::Start),
+            _ => props.alignment.clone(),
+        };
+    }
+    if let Some(ind) = ppr.child("ind") {
+        if let Some(left) = ind
+            .attr("left")
+            .or_else(|| ind.attr("start"))
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            if left >= 0.0 {
+                props.margin_left_mm = Some((twips_to_mm(left).round() as u16).min(70));
+            }
+        }
+        if let Some(right) = ind
+            .attr("right")
+            .or_else(|| ind.attr("end"))
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            if right >= 0.0 {
+                props.margin_right_mm = Some((twips_to_mm(right).round() as u16).min(70));
+            }
+        }
+    }
+    if let Some(spacing) = ppr.child("spacing") {
+        if let Some(before) = spacing.attr("before").and_then(|v| v.parse::<f32>().ok()) {
+            if before >= 0.0 {
+                props.margin_top_mm = Some((twips_to_mm(before).round() as u16).min(30));
+            }
+        }
+        if let Some(after) = spacing.attr("after").and_then(|v| v.parse::<f32>().ok()) {
+            if after >= 0.0 {
+                props.margin_bottom_mm = Some((twips_to_mm(after).round() as u16).min(30));
+            }
+        }
+    }
+    if let Some(shd) = ppr.child("shd") {
+        if shd.attr("val") != Some("nil") {
+            if let Some(fill) = shd.attr("fill").and_then(normalize_ooxml_hex_color) {
+                props.paragraph_background = Some(fill);
             }
         }
     }
 }
 
-fn parse_docx_table(table: &XmlNode) -> Table {
+fn apply_docx_run_properties(rpr: &XmlNode, props: &mut StyleProps) {
+    if let Some(b) = rpr.child("b") {
+        props.bold = Some(parse_ooxml_toggle(b));
+    }
+    if let Some(i) = rpr.child("i") {
+        props.italic = Some(parse_ooxml_toggle(i));
+    }
+    if let Some(u) = rpr.child("u") {
+        props.underline = Some(parse_ooxml_toggle(u));
+    }
+    if let Some(caps) = rpr.child("caps") {
+        props.caps = Some(parse_ooxml_toggle(caps));
+    } else if let Some(sc) = rpr.child("smallCaps") {
+        props.caps = Some(parse_ooxml_toggle(sc));
+    }
+    if let Some(color) = rpr.child("color").and_then(|n| n.attr("val")) {
+        if let Some(hex) = normalize_ooxml_hex_color(color) {
+            props.color = Some(hex);
+        } else if color.eq_ignore_ascii_case("auto") {
+            props.color = Some(String::new());
+        }
+    }
+    if let Some(hl) = rpr.child("highlight").and_then(|n| n.attr("val")) {
+        if let Some(hex) = ooxml_highlight_hex(hl) {
+            props.background = Some(hex);
+        }
+    }
+    if let Some(shd) = rpr.child("shd") {
+        if shd.attr("val") != Some("nil") {
+            if let Some(fill) = shd.attr("fill").and_then(normalize_ooxml_hex_color) {
+                props.background = Some(fill);
+            }
+        }
+    }
+    if let Some(sz) = rpr
+        .child("sz")
+        .and_then(|n| n.attr("val"))
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        if sz > 0 {
+            props.font_size_pt = Some(((sz + 1) / 2).clamp(6, 72) as u16);
+        }
+    }
+    if let Some(fonts) = rpr.child("rFonts") {
+        if let Some(ascii) = fonts.attr("ascii").or_else(|| fonts.attr("hAnsi")) {
+            let lower = ascii.to_ascii_lowercase();
+            if lower.contains("courier") || lower.contains("consola") || lower.contains("mono") {
+                props.code = Some(true);
+            }
+            props.font_family = Some(ascii.to_string());
+        }
+    }
+}
+
+fn parse_docx_table(
+    table: &XmlNode,
+    relationships: &BTreeMap<String, String>,
+    styles: &BTreeMap<String, StyleProps>,
+) -> Table {
     let mut rows: Vec<TableRow> = Vec::new();
     for row in table.children_named("tr") {
         let mut cells: Vec<TableCell> = Vec::new();
@@ -837,7 +1251,7 @@ fn parse_docx_table(table: &XmlNode) -> Table {
             // A `<w:tc>` may interleave `<w:p>` and nested `<w:tbl>`
             // children. Walk in document order and recurse into nested
             // tables so their text is never lost.
-            collect_cell_blocks(cell, &mut paragraphs);
+            collect_cell_blocks(cell, relationships, styles, &mut paragraphs);
             if paragraphs.is_empty() {
                 paragraphs.push(Paragraph::default());
             }
@@ -851,15 +1265,20 @@ fn parse_docx_table(table: &XmlNode) -> Table {
     }
 }
 
-fn collect_cell_blocks(node: &XmlNode, out: &mut Vec<Paragraph>) {
+fn collect_cell_blocks(
+    node: &XmlNode,
+    relationships: &BTreeMap<String, String>,
+    styles: &BTreeMap<String, StyleProps>,
+    out: &mut Vec<Paragraph>,
+) {
     for item in &node.items {
         let XmlItem::Node(child) = item else {
             continue;
         };
         match child.local_name() {
             "p" => {
-                let info = parse_docx_paragraph(child, &BTreeMap::new(), &BTreeMap::new());
-                let para = build_paragraph(info.spans);
+                let info = parse_docx_paragraph(child, relationships, styles);
+                let para = build_styled_paragraph(info.spans, info.style, info.text_style);
                 if !para
                     .spans
                     .iter()
@@ -869,7 +1288,7 @@ fn collect_cell_blocks(node: &XmlNode, out: &mut Vec<Paragraph>) {
                 }
             }
             "tbl" => {
-                let nested = parse_docx_table(child);
+                let nested = parse_docx_table(child, relationships, styles);
                 for row in &nested.rows {
                     for c in &row.cells {
                         for p in &c.paragraphs {
@@ -904,15 +1323,15 @@ fn parse_odt_styles(root: &XmlNode) -> BTreeMap<String, StyleProps> {
         let mut props = StyleProps::default();
         if let Some(text_props) = style.child("text-properties") {
             if matches!(text_props.attr("font-weight"), Some("bold")) {
-                props.bold = true;
+                props.bold = Some(true);
             }
             if matches!(text_props.attr("font-style"), Some("italic")) {
-                props.italic = true;
+                props.italic = Some(true);
             }
             if let Some(font_name) = text_props.attr("font-name") {
                 let lower = font_name.to_ascii_lowercase();
                 if lower.contains("mono") || lower.contains("courier") {
-                    props.code = true;
+                    props.code = Some(true);
                 }
             }
         }
@@ -978,8 +1397,7 @@ fn parse_odt_text_children(
                 let mut items: Vec<ListItem> = Vec::new();
                 for list_item in node.children_named("list-item") {
                     let paragraph_node = list_item
-                        .children
-                        .iter()
+                        .child_nodes()
                         .find(|child| matches!(child.local_name(), "p" | "h"));
                     if let Some(paragraph_node) = paragraph_node {
                         items.push(ListItem {
@@ -1044,9 +1462,15 @@ fn parse_odt_items(
                     let mut style = inherited.clone();
                     if let Some(style_name) = node.attr("style-name") {
                         if let Some(props) = styles.get(style_name) {
-                            style.bold |= props.bold;
-                            style.italic |= props.italic;
-                            style.code |= props.code;
+                            if let Some(b) = props.bold {
+                                style.bold = b;
+                            }
+                            if let Some(i) = props.italic {
+                                style.italic = i;
+                            }
+                            if let Some(c) = props.code {
+                                style.code = c;
+                            }
                         }
                     }
                     parse_odt_items(&node.items, styles, &style, spans);
@@ -1092,8 +1516,7 @@ fn parse_odt_table(table: &XmlNode, styles: &BTreeMap<String, StyleProps>) -> Ta
             .unwrap_or(1);
         let mut cells: Vec<TableCell> = Vec::new();
         for cell in row
-            .children
-            .iter()
+            .child_nodes()
             .filter(|child| matches!(child.local_name(), "table-cell" | "covered-table-cell"))
         {
             let repeat_cols = cell
@@ -1102,8 +1525,7 @@ fn parse_odt_table(table: &XmlNode, styles: &BTreeMap<String, StyleProps>) -> Ta
                 .unwrap_or(1);
             let mut paragraphs: Vec<Paragraph> = Vec::new();
             for paragraph in cell
-                .children
-                .iter()
+                .child_nodes()
                 .filter(|child| matches!(child.local_name(), "p" | "h"))
             {
                 let para =
@@ -1174,5 +1596,74 @@ mod tests {
         let html = b"<p>hello</p>";
         let doc = load_bytes("h", html, "html").unwrap();
         assert!(doc.plain_text().contains("hello"));
+    }
+
+    #[test]
+    fn docx_styles_resolve_inheritance_toggles_colors_and_alignment() {
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
+          <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+            <w:name w:val="Normal"/>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="BoldParent">
+            <w:basedOn w:val="Normal"/>
+            <w:pPr><w:jc w:val="right"/><w:shd w:val="clear" w:fill="DDDDDD"/></w:pPr>
+            <w:rPr><w:b/><w:color w:val="365F91"/></w:rPr>
+          </w:style>
+          <w:style w:type="character" w:styleId="IntenseEmphasis">
+            <w:rPr><w:b/><w:i/><w:color w:val="4F81BD"/></w:rPr>
+          </w:style>
+        </w:styles>"#;
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p>
+              <w:pPr><w:pStyle w:val="BoldParent"/></w:pPr>
+              <w:r><w:t>Inherited </w:t></w:r>
+              <w:r><w:rPr><w:b w:val="0"/><w:i/></w:rPr><w:t>NotBold</w:t></w:r>
+              <w:r><w:rPr><w:color w:val="FF0000"/><w:highlight w:val="yellow"/><w:u w:val="single"/></w:rPr><w:t>Alert</w:t></w:r>
+              <w:r><w:rPr><w:rStyle w:val="IntenseEmphasis"/><w:caps/></w:rPr><w:t>loud</w:t></w:r>
+            </w:p>
+            <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+          </w:body>
+        </w:document>"#;
+        let entries = vec![
+            lo_zip::ZipEntry::new("word/document.xml", doc_xml.as_bytes().to_vec()),
+            lo_zip::ZipEntry::new("word/styles.xml", styles_xml.as_bytes().to_vec()),
+        ];
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        lo_zip::write_zip(&mut cursor, &entries).expect("zip");
+        let zip_bytes = cursor.into_inner();
+        let doc = from_docx_bytes("test", &zip_bytes).expect("parse docx");
+        assert_eq!(doc.page_style.width_mm, 216);
+        assert_eq!(doc.page_style.height_mm, 279);
+        let Block::Paragraph(para) = &doc.body[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(para.style.alignment, Alignment::End);
+        assert_eq!(para.text_style.background, "#DDDDDD");
+        assert_eq!(para.text_style.color, "#365F91");
+        assert_eq!(para.text_style.font_size_pt, 11);
+        // Run 0: inherited bold from BoldParent
+        assert!(matches!(&para.spans[0], Inline::Bold(t) if t == "Inherited "));
+        // Run 1: w:b w:val="0" disabled bold, w:i enabled italic
+        assert!(matches!(&para.spans[1], Inline::Italic(t) if t == "NotBold"));
+        // Run 2: red + yellow highlight + underline + inherited bold
+        assert!(matches!(
+            &para.spans[2],
+            Inline::Styled { text, style, .. }
+                if text == "Alert"
+                    && style.color == "#FF0000"
+                    && style.background == "#FFFF00"
+                    && style.underline
+                    && style.bold
+        ));
+        // Run 3: rStyle IntenseEmphasis + caps
+        assert!(matches!(
+            &para.spans[3],
+            Inline::Styled { text, style, .. }
+                if text == "LOUD" && style.bold && style.italic && style.color == "#4F81BD"
+        ));
     }
 }

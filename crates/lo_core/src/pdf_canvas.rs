@@ -17,10 +17,12 @@ pub enum PdfFont {
     Helvetica,
     HelveticaBold,
     HelveticaOblique,
+    HelveticaBoldOblique,
     Courier,
     TimesRoman,
     TimesBold,
     TimesItalic,
+    TimesBoldItalic,
 }
 
 impl PdfFont {
@@ -33,6 +35,8 @@ impl PdfFont {
             Self::TimesRoman => "F5",
             Self::TimesBold => "F6",
             Self::TimesItalic => "F7",
+            Self::HelveticaBoldOblique => "F8",
+            Self::TimesBoldItalic => "F9",
         }
     }
 
@@ -45,17 +49,28 @@ impl PdfFont {
             Self::TimesRoman => "Times-Roman",
             Self::TimesBold => "Times-Bold",
             Self::TimesItalic => "Times-Italic",
+            Self::HelveticaBoldOblique => "Helvetica-BoldOblique",
+            Self::TimesBoldItalic => "Times-BoldItalic",
         }
     }
 
     fn is_bold(self) -> bool {
-        matches!(self, Self::HelveticaBold | Self::TimesBold)
+        matches!(
+            self,
+            Self::HelveticaBold
+                | Self::HelveticaBoldOblique
+                | Self::TimesBold
+                | Self::TimesBoldItalic
+        )
     }
 
     fn is_italic(self) -> bool {
         matches!(
             self,
-            Self::HelveticaOblique | Self::TimesItalic
+            Self::HelveticaOblique
+                | Self::HelveticaBoldOblique
+                | Self::TimesItalic
+                | Self::TimesBoldItalic
         )
     }
 }
@@ -480,6 +495,8 @@ impl PdfDocument {
             PdfFont::TimesRoman,
             PdfFont::TimesBold,
             PdfFont::TimesItalic,
+            PdfFont::HelveticaBoldOblique,
+            PdfFont::TimesBoldItalic,
         ] {
             objects.push(
                 format!(
@@ -529,7 +546,7 @@ impl PdfDocument {
                 .enumerate()
                 .map(|(font_index, object)| format!(" /FU{font_index} {object} 0 R"))
                 .collect::<String>();
-            let resources = format!("<< /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R /F6 8 0 R /F7 9 0 R{unicode_resource} >>{xobjects} >>");
+            let resources = format!("<< /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R /F6 8 0 R /F7 9 0 R /F8 10 0 R /F9 11 0 R{unicode_resource} >>{xobjects} >>");
             let annotations = if page.links.is_empty() {
                 String::new()
             } else {
@@ -659,15 +676,34 @@ fn render_page_commands(
     page: &PdfPage,
     unicode_fonts: &[EmbeddedUnicodeFont],
 ) -> Result<String> {
-    let mut commands = page.commands.clone();
-    for (index, text) in page.unicode_texts.iter().enumerate() {
-        let encoded = encode_unicode_text(text, unicode_fonts)?;
-        commands = commands.replace(
-            &format!("__LO_UNICODE_TEXT_{index}__"),
-            &encoded,
-        );
+    if page.unicode_texts.is_empty() {
+        return Ok(page.commands.clone());
     }
-    Ok(commands)
+    const PREFIX: &str = "__LO_UNICODE_TEXT_";
+    const SUFFIX: &str = "__";
+    let src = page.commands.as_str();
+    let mut out = String::with_capacity(src.len() + page.unicode_texts.len() * 32);
+    let mut cursor = 0usize;
+    while let Some(rel) = src[cursor..].find(PREFIX) {
+        let start = cursor + rel;
+        out.push_str(&src[cursor..start]);
+        let num_start = start + PREFIX.len();
+        if let Some(end_rel) = src[num_start..].find(SUFFIX) {
+            let num_end = num_start + end_rel;
+            if let Ok(index) = src[num_start..num_end].parse::<usize>() {
+                if let Some(text) = page.unicode_texts.get(index) {
+                    let encoded = encode_unicode_text(text, unicode_fonts)?;
+                    out.push_str(&encoded);
+                    cursor = num_end + SUFFIX.len();
+                    continue;
+                }
+            }
+        }
+        out.push_str(PREFIX);
+        cursor = num_start;
+    }
+    out.push_str(&src[cursor..]);
+    Ok(out)
 }
 
 fn encode_unicode_text(text: &UnicodeText, fonts: &[EmbeddedUnicodeFont]) -> Result<String> {

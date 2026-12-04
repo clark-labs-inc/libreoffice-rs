@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use lo_core::{
     parse_xml_document, Length, LoError, Presentation, Rect, Result, Shape, ShapeKind, ShapeStyle,
-    Slide, SlideElement, TextBox, TextBoxStyle, XmlItem, XmlNode,
+    Size, Slide, SlideElement, TextBox, TextBoxStyle, XmlItem, XmlNode,
 };
 use lo_zip::{rels_path_for, resolve_part_target, ZipArchive};
 
@@ -108,6 +108,18 @@ pub fn from_pptx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<Present
     let rels = parse_relationships(&zip, "ppt/presentation.xml")?;
 
     let mut deck = Presentation::new(title);
+    if let Some(sld_sz) = presentation_xml.child("sldSz") {
+        if let (Some(cx), Some(cy)) = (
+            sld_sz.attr("cx").and_then(|v| v.parse::<f32>().ok()),
+            sld_sz.attr("cy").and_then(|v| v.parse::<f32>().ok()),
+        ) {
+            let w_mm = cx / 36_000.0;
+            let h_mm = cy / 36_000.0;
+            if w_mm >= 50.0 && h_mm >= 50.0 {
+                deck.page_size = Size::new(Length::mm(w_mm), Length::mm(h_mm));
+            }
+        }
+    }
     if let Some(list) = presentation_xml.child("sldIdLst") {
         for (index, slide_id) in list.children_named("sldId").enumerate() {
             let target = slide_id
@@ -165,7 +177,7 @@ fn walk_for_tables(node: &XmlNode, out: &mut Vec<Vec<String>>) {
             out.push(rows);
         }
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         walk_for_tables(child, out);
     }
 }
@@ -232,7 +244,7 @@ fn collect_text_nodes(node: &XmlNode, out: &mut Vec<String>) {
     if node.local_name() == "t" {
         out.push(node.text_content());
     }
-    for child in &node.children {
+    for child in node.child_nodes() {
         collect_text_nodes(child, out);
     }
 }
@@ -290,7 +302,7 @@ fn parse_pptx_slide(
 /// Recursively walk a `<p:spTree>` (or nested `<p:grpSp>`) collecting
 /// shapes, group shapes, and graphic frames into the slide.
 fn walk_pptx_sp_tree(node: &XmlNode, slide: &mut Slide, title_set: &mut bool) {
-    for child in &node.children {
+    for child in node.child_nodes() {
         match child.local_name() {
             "sp" => parse_pptx_shape_into(child, slide, title_set),
             "grpSp" => walk_pptx_sp_tree(child, slide, title_set),
@@ -343,13 +355,14 @@ fn parse_pptx_shape_into(shape: &XmlNode, slide: &mut Slide, title_set: &mut boo
         .child("txBody")
         .map(parse_pptx_text_body)
         .unwrap_or_default();
+    let textbox_style = parse_pptx_textbox_style(shape);
     if matches!(placeholder, "title" | "ctrTitle" | "subTitle") && !paragraphs.is_empty() {
         slide.name = paragraphs.join(" ");
         *title_set = true;
         slide.elements.push(SlideElement::TextBox(TextBox {
             frame,
             text: paragraphs.join("\n"),
-            style: TextBoxStyle::default(),
+            style: textbox_style,
         }));
         return;
     }
@@ -357,17 +370,66 @@ fn parse_pptx_shape_into(shape: &XmlNode, slide: &mut Slide, title_set: &mut boo
         slide.elements.push(SlideElement::TextBox(TextBox {
             frame,
             text: paragraphs.join("\n"),
-            style: TextBoxStyle::default(),
+            style: textbox_style,
         }));
         return;
     }
     if let Some(shape_kind) = parse_pptx_shape_kind(shape) {
         slide.elements.push(SlideElement::Shape(Shape {
             frame,
-            style: ShapeStyle::default(),
+            style: parse_pptx_shape_style(shape),
             kind: shape_kind,
         }));
     }
+}
+
+fn first_srgb_color(node: &XmlNode) -> Option<String> {
+    if let Some(srgb) = node.child("srgbClr").and_then(|n| n.attr("val")) {
+        let trimmed = srgb.trim().trim_start_matches('#');
+        if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(format!("#{trimmed}"));
+        }
+    }
+    None
+}
+
+fn parse_pptx_shape_style(shape: &XmlNode) -> ShapeStyle {
+    let mut style = ShapeStyle::default();
+    if let Some(sp_pr) = shape.child("spPr") {
+        if let Some(fill) = sp_pr.child("solidFill").and_then(first_srgb_color) {
+            style.fill = fill;
+        }
+        if let Some(ln) = sp_pr.child("ln") {
+            if let Some(stroke) = ln.child("solidFill").and_then(first_srgb_color) {
+                style.stroke = stroke;
+            }
+            if let Some(w) = ln.attr("w").and_then(|v| v.parse::<f32>().ok()) {
+                style.stroke_width_mm = (w / 36_000.0).round().clamp(0.0, 20.0) as u16;
+            }
+        }
+    }
+    style
+}
+
+fn parse_pptx_textbox_style(shape: &XmlNode) -> TextBoxStyle {
+    let mut style = TextBoxStyle::default();
+    if let Some(sp_pr) = shape.child("spPr") {
+        if let Some(fill) = sp_pr.child("solidFill").and_then(first_srgb_color) {
+            style.background = fill;
+        }
+    }
+    if let Some(tx_body) = shape.child("txBody") {
+        // Look for the first run's explicit text color if present.
+        let mut rprs = Vec::new();
+        tx_body.descendants_named("rPr", &mut rprs);
+        for rpr in rprs {
+            if let Some(fg) = rpr.child("solidFill").and_then(first_srgb_color) {
+                style.foreground = fg;
+                break;
+            }
+        }
+    }
+    style
 }
 
 fn parse_pptx_transform(shape: &XmlNode) -> (f32, f32, f32, f32) {
@@ -503,8 +565,7 @@ fn parse_odp_frame(frame: &XmlNode, slide: &mut Slide) {
         return;
     };
     let paragraphs: Vec<String> = text_box
-        .children
-        .iter()
+        .child_nodes()
         .filter(|child| matches!(child.local_name(), "p" | "h"))
         .map(|node| node.text_content())
         .filter(|text| !text.trim().is_empty())

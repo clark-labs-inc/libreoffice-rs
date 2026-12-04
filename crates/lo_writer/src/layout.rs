@@ -6,10 +6,6 @@
 //! tables with borders, and image placeholders with their real document
 //! footprint.
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::PathBuf;
-
 use lo_core::{
     decode_png, decode_webp, parse_xml_document, Alignment, Block, Heading, ImageBlock, Inline,
     ListBlock, ListItem, PageStyle, Paragraph, PdfDocument, PdfFont, Result, Table, TableCell,
@@ -132,14 +128,18 @@ pub fn try_render_document_pdf(doc: &TextDocument) -> Result<Vec<u8>> {
             }
             Block::Image(image) => {
                 let max_width = ctx.page_w - ctx.margin_l - ctx.margin_r;
-                let mut width = image.size.width.as_pt().max(80.0).min(max_width);
-                let mut height = image.size.height.as_pt().max(48.0);
                 let max_height = ctx.page_h - ctx.margin_t - ctx.margin_b - 28.0;
+                let mut width = image.size.width.as_pt().max(8.0);
+                let mut height = image.size.height.as_pt().max(8.0);
+                if width > max_width {
+                    height *= max_width / width;
+                    width = max_width;
+                }
                 if height > max_height {
                     width *= max_height / height;
                     height = max_height;
                 }
-                y = ensure_room(&ctx, &mut pdf, &mut page_index, y, height + 18.0);
+                y = ensure_room(&ctx, &mut pdf, &mut page_index, y, height + 12.0);
                 let bottom = y - height;
                 let resource = register_pdf_image(&mut pdf, image);
                 let page = pdf.page_mut(page_index).expect("page");
@@ -179,26 +179,7 @@ pub fn try_render_document_pdf(doc: &TextDocument) -> Result<Vec<u8>> {
                     );
                 }
                 page.end_tag();
-                if !image.alt.trim().is_empty() {
-                    page.begin_tag("Caption", None);
-                    page.text_rgb(
-                        ctx.margin_l,
-                        bottom - 11.0,
-                        9.0,
-                        PdfFont::HelveticaOblique,
-                        &image.alt,
-                        0.35,
-                        0.33,
-                        0.30,
-                    );
-                    page.end_tag();
-                }
-                y = bottom
-                    - if image.alt.trim().is_empty() {
-                        12.0
-                    } else {
-                        22.0
-                    };
+                y = bottom - 10.0;
             }
             Block::Section(section) => {
                 y = ensure_room(&ctx, &mut pdf, &mut page_index, y, 20.0);
@@ -261,9 +242,10 @@ fn render_heading(
     mut y: f32,
     heading: &Heading,
 ) -> f32 {
-    let size = heading_font_size(heading.level);
+    let default_size = heading_font_size(heading.level);
     y = ensure_room(ctx, pdf, page_index, y, heading_height(ctx, heading));
-    let paragraph = styled_heading_paragraph(heading, size);
+    let paragraph = styled_heading_paragraph(heading, default_size);
+    let size = paragraph.text_style.font_size_pt as f32;
     let role = format!("H{}", heading.level.clamp(1, 6));
     y = render_paragraph(ctx, pdf, page_index, y, &paragraph, size, 0.0, &role);
     y - HEADING_TRAILING_GAP
@@ -281,8 +263,10 @@ fn heading_font_size(level: u8) -> f32 {
 
 fn styled_heading_paragraph(heading: &Heading, size: f32) -> Paragraph {
     let mut paragraph = heading.content.clone();
-    paragraph.text_style.font_size_pt = size.round() as u16;
-    paragraph.text_style.bold = true;
+    if paragraph.text_style.font_size_pt == 0 {
+        paragraph.text_style.font_size_pt = size.round() as u16;
+        paragraph.text_style.bold = true;
+    }
     paragraph.style.margin_top_mm = paragraph
         .style
         .margin_top_mm
@@ -292,8 +276,9 @@ fn styled_heading_paragraph(heading: &Heading, size: f32) -> Paragraph {
 }
 
 fn heading_height(ctx: &LayoutContext, heading: &Heading) -> f32 {
-    let size = heading_font_size(heading.level);
-    let paragraph = styled_heading_paragraph(heading, size);
+    let default_size = heading_font_size(heading.level);
+    let paragraph = styled_heading_paragraph(heading, default_size);
+    let size = paragraph.text_style.font_size_pt as f32;
     paragraph_height(
         &paragraph,
         size,
@@ -1225,7 +1210,7 @@ fn render_svg_image(
         svg_width,
         svg_height,
     };
-    for child in &root.children {
+    for child in root.child_nodes() {
         render_svg_node(page, child, transform);
     }
     true
@@ -1263,7 +1248,7 @@ impl SvgTransform {
 
 fn render_svg_node(page: &mut lo_core::PdfPage, node: &XmlNode, transform: SvgTransform) {
     if matches!(node.local_name(), "g" | "svg") {
-        for child in &node.children {
+        for child in node.child_nodes() {
             render_svg_node(page, child, transform);
         }
         return;
@@ -1820,24 +1805,11 @@ impl LayoutContext {
 }
 
 #[derive(Clone, Debug, Default)]
-struct FontResolver {
-    installed: BTreeSet<String>,
-}
+struct FontResolver;
 
 impl FontResolver {
     fn scan() -> Self {
-        let mut installed = BTreeSet::new();
-        let mut roots = vec![
-            PathBuf::from("/usr/share/fonts"),
-            PathBuf::from("/usr/local/share/fonts"),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            roots.push(PathBuf::from(home).join(".fonts"));
-        }
-        for root in roots {
-            collect_font_names(&root, &mut installed);
-        }
-        Self { installed }
+        Self
     }
 
     fn pick(&self, requested: Option<&str>, bold: bool, italic: bool) -> PdfFont {
@@ -1851,43 +1823,22 @@ impl FontResolver {
             || request.contains("code")
             || request.contains("courier")
             || request.contains("consolas");
-        let known = if request.is_empty() {
-            false
-        } else {
-            self.installed.iter().any(|name| name.contains(&request))
-        };
         if mono {
             return PdfFont::Courier;
         }
-        if serif || known && (request.contains("times") || request.contains("serif")) {
+        if serif {
             return match (bold, italic) {
-                (true, _) => PdfFont::TimesBold,
+                (true, true) => PdfFont::TimesBoldItalic,
+                (true, false) => PdfFont::TimesBold,
                 (false, true) => PdfFont::TimesItalic,
-                _ => PdfFont::TimesRoman,
+                (false, false) => PdfFont::TimesRoman,
             };
         }
         match (bold, italic) {
-            (true, _) => PdfFont::HelveticaBold,
+            (true, true) => PdfFont::HelveticaBoldOblique,
+            (true, false) => PdfFont::HelveticaBold,
             (false, true) => PdfFont::HelveticaOblique,
-            _ => PdfFont::Helvetica,
-        }
-    }
-}
-
-fn collect_font_names(root: &PathBuf, out: &mut BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_font_names(&path, out);
-        } else if let Some(ext) = path.extension().and_then(|value| value.to_str()) {
-            if matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
-                if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
-                    out.insert(stem.to_ascii_lowercase());
-                }
-            }
+            (false, false) => PdfFont::Helvetica,
         }
     }
 }

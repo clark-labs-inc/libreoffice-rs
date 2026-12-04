@@ -131,6 +131,9 @@ fn xlsx_text(node: &XmlNode) -> String {
         match item {
             XmlItem::Text(text) => out.push_str(text),
             XmlItem::Node(child) => match child.local_name() {
+                // Skip East Asian phonetic ruby annotations (<rPh>, <phoneticPr>)
+                // which Excel appends after the visible <t> text inside <si>.
+                "rPh" | "phoneticPr" => {}
                 "t" => out.push_str(&child.text_content()),
                 _ => out.push_str(&xlsx_text(child)),
             },
@@ -207,25 +210,28 @@ fn parse_xlsx_value(cell: &XmlNode, shared_strings: &[String]) -> CellValue {
     }
 }
 
-/// Parse a cell reference like "A1" -> (row, col) (1-based).
+/// Parse a cell reference like "A1" -> (row, col) (1-based) with zero heap allocations.
 fn parse_cell_ref(reference: &str) -> Option<(u32, u32)> {
-    let mut letters = String::new();
-    let mut digits = String::new();
-    for ch in reference.chars() {
-        if ch.is_ascii_alphabetic() {
-            letters.push(ch.to_ascii_uppercase());
-        } else if ch.is_ascii_digit() {
-            digits.push(ch);
+    let mut col: u32 = 0;
+    let mut row: u32 = 0;
+    let mut has_col = false;
+    let mut has_row = false;
+    for byte in reference.bytes() {
+        if byte.is_ascii_alphabetic() {
+            if has_row {
+                return None;
+            }
+            let upper = byte.to_ascii_uppercase();
+            col = col.checked_mul(26)?.checked_add((upper - b'A') as u32 + 1)?;
+            has_col = true;
+        } else if byte.is_ascii_digit() {
+            row = row.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
+            has_row = true;
         }
     }
-    if letters.is_empty() || digits.is_empty() {
+    if !has_col || !has_row || row == 0 {
         return None;
     }
-    let mut col: u32 = 0;
-    for ch in letters.chars() {
-        col = col * 26 + ((ch as u8 - b'A') as u32 + 1);
-    }
-    let row = digits.parse::<u32>().ok()?;
     Some((row, col))
 }
 
@@ -242,16 +248,20 @@ fn parse_ods_sheet(node: &XmlNode) -> Sheet {
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(1);
         let row_values = parse_ods_row(row_node);
-        for _ in 0..repeat_rows {
+        if row_values.is_empty() {
+            row_index = row_index.saturating_add(repeat_rows);
+            continue;
+        }
+        // Cap non-empty repeated rows so malformed/huge repeats cannot OOM.
+        let count = repeat_rows.min(100_000);
+        for _ in 0..count {
             for (col, value) in &row_values {
-                if *value != CellValue::Empty {
-                    sheet.set(
-                        CellAddr::new(row_index.saturating_sub(1), col.saturating_sub(1)),
-                        value.clone(),
-                    );
-                }
+                sheet.set(
+                    CellAddr::new(row_index.saturating_sub(1), col.saturating_sub(1)),
+                    value.clone(),
+                );
             }
-            row_index += 1;
+            row_index = row_index.saturating_add(1);
         }
     }
     sheet
@@ -261,8 +271,7 @@ fn parse_ods_row(row_node: &XmlNode) -> Vec<(u32, CellValue)> {
     let mut values = Vec::new();
     let mut col_index: u32 = 1;
     for cell in row_node
-        .children
-        .iter()
+        .child_nodes()
         .filter(|child| matches!(child.local_name(), "table-cell" | "covered-table-cell"))
     {
         let repeat_cols = cell
@@ -274,9 +283,14 @@ fn parse_ods_row(row_node: &XmlNode) -> Vec<(u32, CellValue)> {
         } else {
             parse_ods_value(cell)
         };
-        for _ in 0..repeat_cols {
+        if value == CellValue::Empty {
+            col_index = col_index.saturating_add(repeat_cols);
+            continue;
+        }
+        let count = repeat_cols.min(16_384);
+        for _ in 0..count {
             values.push((col_index, value.clone()));
-            col_index += 1;
+            col_index = col_index.saturating_add(1);
         }
     }
     values
@@ -293,8 +307,7 @@ fn parse_ods_value(cell: &XmlNode) -> CellValue {
     }
     let value_type = cell.attr("value-type").unwrap_or("string");
     let text = cell
-        .children
-        .iter()
+        .child_nodes()
         .filter(|child| matches!(child.local_name(), "p" | "h"))
         .map(|paragraph| paragraph.text_content())
         .collect::<Vec<_>>()
@@ -377,5 +390,29 @@ mod tests {
             sheet.get(CellAddr::new(0, 0)).map(|c| c.value.clone()),
             Some(CellValue::Text("a".to_string()))
         );
+    }
+
+    #[test]
+    fn xlsx_skips_phonetic_runs_and_ods_skips_million_empty_repeats() {
+        let si_xml = "<si><t>東京</t><rPh sb=\"0\" eb=\"2\"><t>トウキョウ</t></rPh><phoneticPr fontId=\"1\"/></si>";
+        let si_node = parse_xml_document(si_xml).expect("si xml");
+        assert_eq!(xlsx_text(&si_node), "東京");
+
+        let ods_table = r#"<table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" table:name="Big">
+            <table:table-row>
+                <table:table-cell office:value-type="string"><text:p>Hello</text:p></table:table-cell>
+                <table:table-cell table:number-columns-repeated="16383"/>
+            </table:table-row>
+            <table:table-row table:number-rows-repeated="1048575">
+                <table:table-cell table:number-columns-repeated="16384"/>
+            </table:table-row>
+        </table:table>"#;
+        let table_node = parse_xml_document(ods_table).expect("ods table");
+        let sheet = parse_ods_sheet(&table_node);
+        assert_eq!(
+            sheet.get(CellAddr::new(0, 0)).map(|c| c.value.clone()),
+            Some(CellValue::Text("Hello".to_string()))
+        );
+        assert_eq!(sheet.max_extent(), (0, 0));
     }
 }

@@ -50,7 +50,7 @@ pub fn from_svg(title: impl Into<String>, svg: &str) -> Result<Drawing> {
         name: "Page1".to_string(),
         elements: Vec::new(),
     };
-    for child in &root.children {
+    for child in root.child_nodes() {
         match child.local_name() {
             "rect" => page.elements.push(DrawElement::Shape(Shape {
                 kind: ShapeKind::Rectangle,
@@ -131,7 +131,7 @@ fn parse_odg_page(node: &XmlNode) -> DrawPage {
         name: node.attr("name").unwrap_or("Page1").to_string(),
         elements: Vec::new(),
     };
-    for child in &node.children {
+    for child in node.child_nodes() {
         match child.local_name() {
             "frame" => {
                 let x = parse_odf_len_mm(child.attr("x")).unwrap_or(0.0);

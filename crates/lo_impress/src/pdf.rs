@@ -145,8 +145,23 @@ fn pick_text_box_font(first_line: &str, y_top: f32, height: f32) -> (PdfFont, f3
     }
 }
 
+fn approx_text_width(text: &str, font_size: f32) -> f32 {
+    let mut units = 0.0f32;
+    for ch in text.chars() {
+        units += match ch {
+            ' ' => 0.28,
+            'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.28,
+            'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' => 0.34,
+            'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.82,
+            c if c.is_ascii_uppercase() => 0.66,
+            _ => 0.54,
+        };
+    }
+    units * font_size
+}
+
 fn wrap_text_lines(text: &str, width: f32, font_size: f32) -> Vec<String> {
-    let max_chars = ((width / (font_size * 0.52)).floor() as usize).max(8);
+    let max_width = width.max(font_size * 4.0);
     let mut out = Vec::new();
     for raw_line in text.split('\n') {
         let mut current = String::new();
@@ -156,7 +171,7 @@ fn wrap_text_lines(text: &str, width: f32, font_size: f32) -> Vec<String> {
             } else {
                 format!("{current} {word}")
             };
-            if candidate.chars().count() <= max_chars {
+            if approx_text_width(&candidate, font_size) <= max_width {
                 current = candidate;
             } else {
                 if !current.is_empty() {

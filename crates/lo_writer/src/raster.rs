@@ -1,6 +1,6 @@
 use lo_core::{
-    parse_hex_color, Alignment, Block, Heading, Inline, ListBlock, Paragraph, RasterImage, Rgba,
-    Table, TextDocument,
+    decode_jpeg, decode_png, decode_webp, parse_hex_color, Alignment, Block, Heading, Inline,
+    ListBlock, Paragraph, RasterImage, Rgba, Table, TextDocument,
 };
 
 #[derive(Clone, Debug)]
@@ -71,16 +71,26 @@ pub fn render_pages(document: &TextDocument, dpi: u32) -> Vec<RasterImage> {
                 y = draw_table(&mut pages, &mut page_index, y, width, height, margin, table);
             }
             Block::Image(image) => {
-                let box_w = mm_to_px(image.size.width.as_mm(), dpi).max(120).min(width - margin * 2);
-                let box_h = mm_to_px(image.size.height.as_mm(), dpi).max(70);
+                let box_w = mm_to_px(image.size.width.as_mm(), dpi).max(60).min(width - margin * 2);
+                let box_h = mm_to_px(image.size.height.as_mm(), dpi).max(36);
                 y = ensure_room(&mut pages, &mut page_index, y, box_h + 24, width, height, margin);
+                let decoded = match image.mime_type.as_str() {
+                    "image/png" => decode_png(&image.data).ok(),
+                    "image/jpeg" => decode_jpeg(&image.data).ok(),
+                    "image/webp" => decode_webp(&image.data).ok(),
+                    _ => None,
+                };
                 let page = &mut pages[page_index];
-                page.fill_rect(margin, y, box_w, box_h, Rgba::rgba(245, 245, 245, 255));
-                page.stroke_rect(margin, y, box_w, box_h, 2, Rgba::rgba(160, 160, 160, 255));
-                page.draw_line(margin, y, margin + box_w, y + box_h, 1, Rgba::rgba(180, 180, 180, 255));
-                page.draw_line(margin + box_w, y, margin, y + box_h, 1, Rgba::rgba(180, 180, 180, 255));
-                let label = format!("image: {}", image.alt);
-                page.draw_text(margin + 8, y + box_h / 2, 14, Rgba::rgba(70, 70, 70, 255), &label, false);
+                if let Some(decoded) = decoded {
+                    page.blit_scaled(&decoded, margin, y, box_w, box_h);
+                } else {
+                    page.fill_rect(margin, y, box_w, box_h, Rgba::rgba(245, 245, 245, 255));
+                    page.stroke_rect(margin, y, box_w, box_h, 2, Rgba::rgba(160, 160, 160, 255));
+                    page.draw_line(margin, y, margin + box_w, y + box_h, 1, Rgba::rgba(180, 180, 180, 255));
+                    page.draw_line(margin + box_w, y, margin, y + box_h, 1, Rgba::rgba(180, 180, 180, 255));
+                    let label = format!("image: {}", image.alt);
+                    page.draw_text(margin + 8, y + box_h / 2, 14, Rgba::rgba(70, 70, 70, 255), &label, false);
+                }
                 y += box_h + 18;
             }
             Block::Section(section) => {

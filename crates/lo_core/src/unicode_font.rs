@@ -1,6 +1,7 @@
 //! Unicode font discovery, subsetting, and PDF CID font metadata.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use fontdb::Database;
 use subsetter::{subset, GlyphRemapper};
@@ -78,20 +79,32 @@ impl EmbeddedUnicodeFont {
     }
 }
 
+fn system_font_database() -> &'static Database {
+    static SYSTEM_DB: OnceLock<Database> = OnceLock::new();
+    SYSTEM_DB.get_or_init(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
 pub(crate) fn build_unicode_fonts(chars: &BTreeSet<char>) -> Result<Vec<EmbeddedUnicodeFont>> {
-    let mut database = Database::new();
-    if let Some(paths) = std::env::var_os(FONT_OVERRIDE_ENV) {
+    let owned_override_db;
+    let database: &Database = if let Some(paths) = std::env::var_os(FONT_OVERRIDE_ENV) {
+        let mut db = Database::new();
         for path in std::env::split_paths(&paths) {
-            database.load_font_file(&path).map_err(|error| {
+            db.load_font_file(&path).map_err(|error| {
                 LoError::Io(format!(
                     "loading Unicode PDF font {}: {error}",
                     path.display()
                 ))
             })?;
         }
+        owned_override_db = db;
+        &owned_override_db
     } else {
-        database.load_system_fonts();
-    }
+        system_font_database()
+    };
 
     let mut candidates = database.faces().collect::<Vec<_>>();
     candidates.sort_by_key(|face| std::cmp::Reverse(font_preference(face)));
@@ -103,21 +116,32 @@ pub(crate) fn build_unicode_fonts(chars: &BTreeSet<char>) -> Result<Vec<Embedded
         for face in &candidates {
             let covered = database
                 .with_face_data(face.id, |data, index| {
-                    Face::parse(data, index)
-                        .ok()
-                        .map(|parsed| {
-                            remaining
-                                .iter()
-                                .filter(|ch| parsed.glyph_index(**ch).is_some())
-                                .copied()
-                                .collect::<BTreeSet<_>>()
-                        })
-                        .unwrap_or_default()
+                    let parsed = Face::parse(data, index).ok()?;
+                    // Skip bitmap/color-only fonts that lack TrueType or CFF outlines.
+                    if parsed.raw_face().table(ttf_parser::Tag::from_bytes(b"glyf")).is_none()
+                        && parsed.raw_face().table(ttf_parser::Tag::from_bytes(b"CFF ")).is_none()
+                    {
+                        return None;
+                    }
+                    let mut seen_glyphs = BTreeSet::new();
+                    let mut matched = BTreeSet::new();
+                    for &ch in &remaining {
+                        if let Some(gid) = parsed.glyph_index(ch) {
+                            if seen_glyphs.insert(gid.0) {
+                                matched.insert(ch);
+                            }
+                        }
+                    }
+                    Some(matched)
                 })
+                .flatten()
                 .unwrap_or_default();
             if covered.len() > selected_chars.len() {
-                selected = Some(face);
+                selected = Some(*face);
                 selected_chars = covered;
+                if selected_chars.len() == remaining.len() {
+                    break;
+                }
             }
         }
         let Some(selected) = selected.filter(|_| !selected_chars.is_empty()) else {

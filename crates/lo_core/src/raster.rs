@@ -74,6 +74,24 @@ pub struct RasterImage {
     pub pixels: Vec<u8>,
 }
 
+/// Decode a JPEG image into RGBA pixels.
+pub fn decode_jpeg(bytes: &[u8]) -> Result<RasterImage> {
+    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .map_err(|error| LoError::Parse(format!("invalid JPEG image: {error}")))?
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return Err(LoError::InvalidInput(
+            "JPEG dimensions must be non-zero".to_string(),
+        ));
+    }
+    Ok(RasterImage {
+        width,
+        height,
+        pixels: decoded.into_raw(),
+    })
+}
+
 /// Decode a WebP image using the pure-Rust `image-webp` codec exposed by
 /// the `image` crate. Animated WebP files resolve to their first frame,
 /// matching the static-image behavior used by PDF readers.
@@ -156,16 +174,128 @@ impl RasterImage {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: Rgba) {
-        if width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 || color.a == 0 {
             return;
         }
-        let x0 = max(0, x);
-        let y0 = max(0, y);
-        let x1 = min(self.width as i32, x + width);
-        let y1 = min(self.height as i32, y + height);
+        let x0 = max(0, x) as usize;
+        let y0 = max(0, y) as usize;
+        let x1 = min(self.width as i32, x + width).max(0) as usize;
+        let y1 = min(self.height as i32, y + height).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        if color.a == 255 {
+            let rgba = [color.r, color.g, color.b, 255u8];
+            let row_start_px = x0 * 4;
+            let row_end_px = x1 * 4;
+            for yy in y0..y1 {
+                let row = &mut self.pixels[yy * stride + row_start_px..yy * stride + row_end_px];
+                for px in row.chunks_exact_mut(4) {
+                    px.copy_from_slice(&rgba);
+                }
+            }
+        } else {
+            let alpha = color.a as u16;
+            let inv = 255u16 - alpha;
+            let cr = color.r as u16 * alpha;
+            let cg = color.g as u16 * alpha;
+            let cb = color.b as u16 * alpha;
+            let row_start_px = x0 * 4;
+            let row_end_px = x1 * 4;
+            for yy in y0..y1 {
+                let row = &mut self.pixels[yy * stride + row_start_px..yy * stride + row_end_px];
+                for px in row.chunks_exact_mut(4) {
+                    px[0] = ((cr + px[0] as u16 * inv) / 255) as u8;
+                    px[1] = ((cg + px[1] as u16 * inv) / 255) as u8;
+                    px[2] = ((cb + px[2] as u16 * inv) / 255) as u8;
+                    px[3] = 255;
+                }
+            }
+        }
+    }
+
+    /// Blit `src` into this image scaled to `(dx, dy, dw, dh)` using bilinear
+    /// filtering with alpha blending.
+    pub fn blit_scaled(&mut self, src: &RasterImage, dx: i32, dy: i32, dw: i32, dh: i32) {
+        if dw <= 0 || dh <= 0 || src.width == 0 || src.height == 0 {
+            return;
+        }
+        let x0 = max(0, dx);
+        let y0 = max(0, dy);
+        let x1 = min(self.width as i32, dx + dw);
+        let y1 = min(self.height as i32, dy + dh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let sw = src.width as f32;
+        let sh = src.height as f32;
+        let max_sx = src.width - 1;
+        let max_sy = src.height - 1;
+        let src_stride = src.width as usize * 4;
+        let dst_stride = self.width as usize * 4;
         for yy in y0..y1 {
+            let fy = ((yy - dy) as f32 + 0.5) * sh / dh as f32 - 0.5;
+            let sy0 = fy.floor().clamp(0.0, max_sy as f32) as u32;
+            let sy1 = (sy0 + 1).min(max_sy);
+            let wy = (fy - sy0 as f32).clamp(0.0, 1.0);
+            let dst_row = yy as usize * dst_stride;
+            let row0 = sy0 as usize * src_stride;
+            let row1 = sy1 as usize * src_stride;
             for xx in x0..x1 {
-                self.blend_pixel(xx, yy, color);
+                let fx = ((xx - dx) as f32 + 0.5) * sw / dw as f32 - 0.5;
+                let sx0 = fx.floor().clamp(0.0, max_sx as f32) as u32;
+                let sx1 = (sx0 + 1).min(max_sx);
+                let wx = (fx - sx0 as f32).clamp(0.0, 1.0);
+
+                let o00 = row0 + sx0 as usize * 4;
+                let o10 = row0 + sx1 as usize * 4;
+                let o01 = row1 + sx0 as usize * 4;
+                let o11 = row1 + sx1 as usize * 4;
+
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+
+                let r = (src.pixels[o00] as f32 * w00
+                    + src.pixels[o10] as f32 * w10
+                    + src.pixels[o01] as f32 * w01
+                    + src.pixels[o11] as f32 * w11)
+                    .round() as u8;
+                let g = (src.pixels[o00 + 1] as f32 * w00
+                    + src.pixels[o10 + 1] as f32 * w10
+                    + src.pixels[o01 + 1] as f32 * w01
+                    + src.pixels[o11 + 1] as f32 * w11)
+                    .round() as u8;
+                let b = (src.pixels[o00 + 2] as f32 * w00
+                    + src.pixels[o10 + 2] as f32 * w10
+                    + src.pixels[o01 + 2] as f32 * w01
+                    + src.pixels[o11 + 2] as f32 * w11)
+                    .round() as u8;
+                let a = (src.pixels[o00 + 3] as f32 * w00
+                    + src.pixels[o10 + 3] as f32 * w10
+                    + src.pixels[o01 + 3] as f32 * w01
+                    + src.pixels[o11 + 3] as f32 * w11)
+                    .round() as u8;
+
+                let dst_off = dst_row + xx as usize * 4;
+                if a == 255 {
+                    self.pixels[dst_off] = r;
+                    self.pixels[dst_off + 1] = g;
+                    self.pixels[dst_off + 2] = b;
+                    self.pixels[dst_off + 3] = 255;
+                } else if a > 0 {
+                    let alpha = a as u16;
+                    let inv = 255u16 - alpha;
+                    self.pixels[dst_off] =
+                        ((r as u16 * alpha + self.pixels[dst_off] as u16 * inv) / 255) as u8;
+                    self.pixels[dst_off + 1] =
+                        ((g as u16 * alpha + self.pixels[dst_off + 1] as u16 * inv) / 255) as u8;
+                    self.pixels[dst_off + 2] =
+                        ((b as u16 * alpha + self.pixels[dst_off + 2] as u16 * inv) / 255) as u8;
+                    self.pixels[dst_off + 3] = 255;
+                }
             }
         }
     }
@@ -314,37 +444,21 @@ impl RasterImage {
     }
 
     pub fn encode_png(&self) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((self.width * self.height * 4 + self.height) as usize);
+        let row_bytes = self.width as usize * 4;
+        let mut raw = Vec::with_capacity((row_bytes + 1) * self.height as usize);
         for y in 0..self.height as usize {
             raw.push(0);
-            let start = y * self.width as usize * 4;
-            let end = start + self.width as usize * 4;
-            raw.extend_from_slice(&self.pixels[start..end]);
+            let start = y * row_bytes;
+            raw.extend_from_slice(&self.pixels[start..start + row_bytes]);
         }
-        let mut z = Vec::new();
-        z.extend_from_slice(&[0x78, 0x01]);
-        let mut remaining = raw.as_slice();
-        while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(65_535);
-            let final_block = chunk_len == remaining.len();
-            z.push(if final_block { 0x01 } else { 0x00 });
-            z.push((chunk_len & 0xFF) as u8);
-            z.push(((chunk_len >> 8) & 0xFF) as u8);
-            let nlen = !chunk_len as u16;
-            z.push((nlen & 0xFF) as u8);
-            z.push((nlen >> 8) as u8);
-            z.extend_from_slice(&remaining[..chunk_len]);
-            remaining = &remaining[chunk_len..];
-        }
-        let adler = adler32(&raw);
-        z.extend_from_slice(&adler.to_be_bytes());
+        let z = crate::deflate::compress_zlib_fast(&raw);
 
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(z.len() + 64);
         out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&self.width.to_be_bytes());
-        ihdr.extend_from_slice(&self.height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&self.width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&self.height.to_be_bytes());
+        ihdr[8..13].copy_from_slice(&[8, 6, 0, 0, 0]);
         write_chunk(&mut out, b"IHDR", &ihdr);
         write_chunk(&mut out, b"IDAT", &z);
         write_chunk(&mut out, b"IEND", &[]);
@@ -507,46 +621,81 @@ fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
     }
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut c = i;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 == 1 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i as usize] = c;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
 fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
-    let mut crc_buf = Vec::with_capacity(tag.len() + data.len());
-    crc_buf.extend_from_slice(tag);
-    crc_buf.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    !crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in bytes {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
+    let crc = !crc32_update(crc32_update(0xFFFF_FFFFu32, tag), data);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 fn glyph_rows(ch: char) -> [u8; 7] {
-    let c = if ch.is_ascii_lowercase() {
-        ch.to_ascii_uppercase()
-    } else {
-        ch
-    };
-    match c {
+    match ch {
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0F, 0x11, 0x0F, 0x01, 0x11, 0x0E],
+        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x11],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'q' => [0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x11, 0x11, 0x0F, 0x01, 0x11, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        '•' => [0x00, 0x00, 0x0E, 0x0E, 0x0E, 0x00, 0x00],
+        '—' | '–' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
@@ -898,22 +1047,48 @@ fn sample_block(
     out
 }
 
+fn dct_matrix() -> &'static [[f32; 8]; 8] {
+    static MATRIX: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
+    MATRIX.get_or_init(|| {
+        let mut m = [[0f32; 8]; 8];
+        for u in 0..8 {
+            let scale = if u == 0 {
+                (1.0_f32 / 8.0).sqrt()
+            } else {
+                (2.0_f32 / 8.0).sqrt()
+            };
+            for x in 0..8 {
+                m[u][x] =
+                    scale * ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.0).cos();
+            }
+        }
+        m
+    })
+}
+
+/// Separable 2D forward DCT using the precomputed 8×8 cosine matrix
+/// (1,024 multiply-adds per block instead of 4,096 runtime `cos()` calls).
 fn fdct(input: &[f32; 64]) -> [f32; 64] {
+    let c = dct_matrix();
+    let mut tmp = [0f32; 64];
+    for y in 0..8 {
+        let row = y * 8;
+        for u in 0..8 {
+            let mut sum = 0f32;
+            for x in 0..8 {
+                sum += input[row + x] * c[u][x];
+            }
+            tmp[row + u] = sum;
+        }
+    }
     let mut out = [0f32; 64];
     for v in 0..8 {
         for u in 0..8 {
             let mut sum = 0f32;
             for y in 0..8 {
-                for x in 0..8 {
-                    let s = input[y * 8 + x];
-                    let cu = ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.0).cos();
-                    let cv = ((2 * y + 1) as f32 * v as f32 * std::f32::consts::PI / 16.0).cos();
-                    sum += s * cu * cv;
-                }
+                sum += tmp[y * 8 + u] * c[v][y];
             }
-            let au = if u == 0 { 1.0 / 2f32.sqrt() } else { 1.0 };
-            let av = if v == 0 { 1.0 / 2f32.sqrt() } else { 1.0 };
-            out[v * 8 + u] = 0.25 * au * av * sum;
+            out[v * 8 + u] = sum;
         }
     }
     out
