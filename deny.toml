@@ -1,5 +1,10 @@
 [advisories]
 yanked = "deny"
+ignore = [
+  # `ttf-parser` 0.25.1 is marked unmaintained upstream with no drop-in upgrade
+  # yet; it is used by `lo_core` and transitively by `fontdb` 0.24.
+  "RUSTSEC-2026-0192",
+]
 [licenses]
 confidence-threshold = 0.8
 allow = [
