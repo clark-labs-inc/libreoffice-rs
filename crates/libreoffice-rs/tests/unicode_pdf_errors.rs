@@ -117,3 +117,13 @@ fn xlsx_draw_math_base_pdf_exports_return_error_on_uncovered_unicode() {
     let db = lo_base::database_from_csv("DB", "Contacts", "icon\n\u{F0E0}\n").expect("build db");
     assert_uncovered_pua_error(lo_base::save_as(&db, "pdf"), "lo_base::save_as");
 }
+
+#[test]
+fn markdown_with_uncovered_emoji_succeeds_without_vector_emoji_font() {
+    let _font = RestrictedUnicodeFont::new();
+
+    let markdown = "# Commercial Data Map\n\n- ✔ Verified (EN\u{00A0}↔\u{00A0}ES → RL)\n- ⛔ Avoid\n- ⚠️ Warning and 🧩 modern emoji\n";
+    let pdf = libreoffice_pure::markdown_to_pdf_bytes("symbols.md", markdown.as_bytes())
+        .expect("markdown with uncovered emoji should degrade gracefully instead of failing");
+    assert!(pdf.starts_with(b"%PDF-"));
+}

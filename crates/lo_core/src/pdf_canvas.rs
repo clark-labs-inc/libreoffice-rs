@@ -765,15 +765,18 @@ fn encode_unicode_text(text: &UnicodeText, fonts: &[EmbeddedUnicodeFont]) -> Res
     let mut active_font = None;
     let mut segment = String::new();
     for ch in text.text.chars() {
-        let font_index = fonts
+        let Some(font_index) = fonts
             .iter()
             .position(|font| font.char_to_cid.contains_key(&ch))
-            .ok_or_else(|| {
-                LoError::Unsupported(format!(
-                    "Unicode PDF fonts do not contain U+{:04X}",
-                    ch as u32
-                ))
-            })?;
+        else {
+            if crate::unicode_font::is_skippable_missing_symbol(ch) {
+                continue;
+            }
+            return Err(LoError::Unsupported(format!(
+                "Unicode PDF fonts do not contain U+{:04X}",
+                ch as u32
+            )));
+        };
         if active_font.is_some_and(|active| active != font_index) {
             append_unicode_segment(
                 &mut encoded,

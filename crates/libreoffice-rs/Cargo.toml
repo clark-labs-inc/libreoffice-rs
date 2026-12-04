@@ -1,6 +1,6 @@
 [package]
 name = "libreoffice-pure"
-version = "0.6.1"
+version = "0.6.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -22,7 +22,7 @@ name = "libreoffice-pure"
 path = "src/bin/libreoffice_pure.rs"
 
 [dependencies]
-lo_core = { path = "../lo_core", version = "0.6.1" }
+lo_core = { path = "../lo_core", version = "0.6.2" }
 lo_zip = { path = "../lo_zip", version = "0.6.0" }
 lo_odf = { path = "../lo_odf", version = "0.6.0" }
 lo_writer = { path = "../lo_writer", version = "0.6.0" }
