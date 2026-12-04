@@ -3,6 +3,7 @@ pub mod html;
 pub mod import;
 pub mod markdown;
 pub mod pdf;
+mod pictures;
 pub mod pptx;
 pub mod raster;
 pub mod svg;
