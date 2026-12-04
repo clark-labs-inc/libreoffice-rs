@@ -8,7 +8,7 @@ pub mod xlsx;
 pub use html::to_html;
 pub use import::{from_ods_bytes, from_xlsx_bytes, load_bytes};
 pub use markdown::to_markdown;
-pub use pdf::to_pdf;
+pub use pdf::{to_pdf, try_to_pdf};
 pub use svg::render_svg;
 pub use xlsx::to_xlsx;
 
@@ -153,7 +153,7 @@ pub fn save_as(workbook: &Workbook, format: &str) -> Result<Vec<u8>> {
             );
             Ok(render_svg(workbook, size).into_bytes())
         }
-        "pdf" => Ok(to_pdf(workbook)),
+        "pdf" => try_to_pdf(workbook),
         "ods" => {
             let tmp = std::env::temp_dir().join(format!(
                 "lo_calc_{}.ods",

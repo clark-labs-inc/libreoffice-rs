@@ -10,7 +10,7 @@ pub mod svg;
 pub use html::to_html;
 pub use import::{from_odp_bytes, from_pptx_bytes, from_text_outline, load_bytes};
 pub use markdown::to_markdown;
-pub use pdf::to_pdf;
+pub use pdf::{to_pdf, try_to_pdf};
 pub use pptx::to_pptx;
 pub use raster::{render_jpeg_pages, render_pages, render_png_pages};
 pub use svg::render_svg;
@@ -199,7 +199,7 @@ pub fn save_as(presentation: &Presentation, format: &str) -> Result<Vec<u8>> {
         "html" => Ok(to_html(presentation).into_bytes()),
         "md" | "markdown" => Ok(to_markdown(presentation).into_bytes()),
         "svg" => Ok(render_svg(presentation).into_bytes()),
-        "pdf" => Ok(to_pdf(presentation)),
+        "pdf" => try_to_pdf(presentation),
         "odp" => {
             let tmp = std::env::temp_dir().join(format!(
                 "lo_impress_{}.odp",

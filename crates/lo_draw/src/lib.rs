@@ -3,7 +3,7 @@ pub mod pdf;
 pub mod svg;
 
 pub use import::{from_odg_bytes, from_svg, load_bytes};
-pub use pdf::to_pdf;
+pub use pdf::{to_pdf, try_to_pdf};
 pub use svg::render_svg;
 
 use std::path::Path;
@@ -167,7 +167,7 @@ pub fn save_odg(path: impl AsRef<Path>, drawing: &Drawing) -> Result<()> {
 pub fn save_as(drawing: &Drawing, format: &str) -> Result<Vec<u8>> {
     match format.to_ascii_lowercase().as_str() {
         "svg" => Ok(render_svg(drawing).into_bytes()),
-        "pdf" => Ok(to_pdf(drawing)),
+        "pdf" => try_to_pdf(drawing),
         "odg" => {
             let tmp = std::env::temp_dir().join(format!(
                 "lo_draw_{}.odg",

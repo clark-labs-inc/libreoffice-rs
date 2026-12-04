@@ -85,6 +85,14 @@ Details: [`docs/quality_benchmark_results.txt`](docs/quality_benchmark_results.t
 
 258 tests pass across 5 test suites (`cargo test --workspace`, integration, benchmarks). 88/88 benchmark assertions cover Writer features (bold, italic, headings, tables, links, lists), Calc features (16 formula functions, CSV round-trips), cross-format compatibility (11 conversion paths validated by real LibreOffice), multilingual support (English, Chinese, Spanish), and edge cases (empty docs, Unicode, 5K-row spreadsheets).
 
+## Unicode PDF fonts
+
+When a PDF export contains characters outside WinAnsi (such as CJK text, symbols, or icon fonts), `libreoffice-pure` embeds subsetted system fonts with `ToUnicode` mappings so text stays searchable.
+
+- By default, installed system fonts are discovered automatically (for example, Noto Sans CJK / Noto Symbols, or `fonts-font-awesome` for private-use Font Awesome icons).
+- Set `LIBREOFFICE_PURE_UNICODE_FONT` to a single font path or an OS-separated path list (`:` on Unix, `;` on Windows) to override system font discovery with deterministic font files.
+- If no available font covers every character in the document, fallible APIs (`convert_bytes`, `docx_to_pdf_bytes`, `pptx_to_pdf_bytes`, `xlsx_to_pdf_bytes`, `markdown_to_pdf_bytes`, and `save_as(..., "pdf")`) return `Err(LoError::Unsupported(...))` listing the missing codepoints.
+
 ## CLI reference
 
 ```bash

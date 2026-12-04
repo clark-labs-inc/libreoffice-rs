@@ -1,6 +1,6 @@
 use lo_core::{
-    escape_text, geometry::Point, svg_footer, svg_header, svg_rect, svg_text, units::Length,
-    write_text_pdf, FormulaDocument, FormulaNode, LoError, Rect, Result, Size,
+    escape_text, geometry::Point, svg_footer, svg_header, svg_rect, svg_text, try_write_text_pdf,
+    units::Length, FormulaDocument, FormulaNode, LoError, Rect, Result, Size,
 };
 
 pub mod import;
@@ -84,8 +84,20 @@ pub fn render_svg(node: &FormulaNode, size: Size) -> String {
 }
 
 /// Render a formula as a single-page text PDF.
+///
+/// # Panics
+///
+/// Panics if the formula contains Unicode text that no installed font can
+/// preserve. Prefer [`try_to_pdf`] or [`save_as`] when handling untrusted or
+/// arbitrary documents.
 pub fn to_pdf(node: &FormulaNode) -> Vec<u8> {
-    write_text_pdf(&[flatten(node)], Length::pt(595.0), Length::pt(200.0))
+    try_to_pdf(node).expect("PDF text contains Unicode that no installed font can preserve")
+}
+
+/// Fallible PDF export used by conversion APIs that must reject Unicode text
+/// when no installed font can preserve every character.
+pub fn try_to_pdf(node: &FormulaNode) -> Result<Vec<u8>> {
+    try_write_text_pdf(&[flatten(node)], Length::pt(595.0), Length::pt(200.0))
 }
 
 /// Dispatch a formula to bytes for the requested format.
@@ -102,7 +114,7 @@ pub fn save_as(document: &FormulaDocument, format: &str) -> Result<Vec<u8>> {
             let size = Size::new(Length::pt(800.0), Length::pt(160.0));
             Ok(render_svg(&document.root, size).into_bytes())
         }
-        "pdf" => Ok(to_pdf(&document.root)),
+        "pdf" => try_to_pdf(&document.root),
         other => Err(LoError::Unsupported(format!(
             "math format not supported: {other}"
         ))),

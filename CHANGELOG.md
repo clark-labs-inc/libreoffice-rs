@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.9 - Fallible PDF export for uncovered Unicode glyphs
+
+- Route `lo_impress::save_as(..., "pdf")` (including `pptx_to_pdf_bytes` and
+  `odp_to_pdf_bytes`) through a new fallible `lo_impress::try_to_pdf` using
+  `PdfDocument::try_finish()` instead of panicking in `PdfDocument::finish()`
+  when a slide contains codepoints no installed font covers (fixes #4).
+- Add matching fallible `try_to_pdf` helpers and wire `save_as(..., "pdf")` to
+  `try_write_text_pdf` across `lo_calc`, `lo_draw`, `lo_math`, and `lo_base` so
+  no conversion entry point panics on uncovered Unicode glyphs.
+- Document `LIBREOFFICE_PURE_UNICODE_FONT` in the root and crate READMEs.
+- Add end-to-end regression tests verifying `Err(LoError::Unsupported(_))`
+  propagation for uncovered private-use codepoints (`U+F0E0`) across PPTX,
+  DOCX, XLSX, Draw, Math, and Base PDF conversions.
+
 ## 0.5.8 - Mixed-script PDF font fallback
 
 - Embed multiple subsetted fonts when one installed font cannot cover every

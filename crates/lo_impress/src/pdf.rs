@@ -4,11 +4,25 @@
 //! PDF canvas. The renderer now respects shape fill/stroke colors,
 //! textbox padding/backgrounds, and wraps textbox content to the frame.
 
-use lo_core::{PdfDocument, PdfFont, Presentation, ShapeKind, SlideElement, TextBoxStyle};
+use lo_core::{PdfDocument, PdfFont, Presentation, Result, ShapeKind, SlideElement, TextBoxStyle};
 
 use crate::chart::render_chart_rows_pdf;
 
+/// Render the presentation to PDF bytes.
+///
+/// # Panics
+///
+/// Panics if the presentation contains Unicode text that no installed font can
+/// preserve. Prefer [`try_to_pdf`] or [`crate::save_as`] when handling
+/// untrusted or arbitrary documents.
 pub fn to_pdf(presentation: &Presentation) -> Vec<u8> {
+    try_to_pdf(presentation)
+        .expect("PDF text contains Unicode that no installed font can preserve")
+}
+
+/// Fallible PDF export used by conversion APIs that must reject Unicode text
+/// when no installed font can preserve every character.
+pub fn try_to_pdf(presentation: &Presentation) -> Result<Vec<u8>> {
     let slide_w = presentation.page_size.width.as_pt().max(320.0);
     let slide_h = presentation.page_size.height.as_pt().max(180.0);
     let mut pdf = PdfDocument::new();
@@ -19,12 +33,12 @@ pub fn to_pdf(presentation: &Presentation) -> Vec<u8> {
             page.rect_fill_rgb(0.0, 0.0, slide_w, slide_h, 1.0, 1.0, 1.0);
             page.text(24.0, slide_h - 32.0, 24.0, PdfFont::HelveticaBold, &presentation.meta.title);
         }
-        return pdf.finish();
+        return pdf.try_finish();
     }
 
     for slide in &presentation.slides {
         let page_index = pdf.add_page(slide_w, slide_h);
-        let page = pdf.page_mut(page_index).expect("slide page");
+        let page = pdf.page_mut(page_index)?;
         page.rect_fill_rgb(0.0, 0.0, slide_w, slide_h, 1.0, 1.0, 1.0);
 
         for element in &slide.elements {
@@ -93,7 +107,7 @@ pub fn to_pdf(presentation: &Presentation) -> Vec<u8> {
 
     }
 
-    pdf.finish()
+    pdf.try_finish()
 }
 
 fn render_text_box(page: &mut lo_core::PdfPage, slide_h: f32, text_box: &lo_core::TextBox) {

@@ -47,6 +47,10 @@ std::fs::write("report-from-markdown.pdf", tagged_pdf).unwrap();
 
 Per-domain crates (`lo_writer`, `lo_calc`, `lo_impress`, `lo_draw`, `lo_math`, `lo_base`) give fine-grained control over document creation and export.
 
+## Unicode PDF fonts
+
+Non-WinAnsi PDF text is embedded via subsetted fonts with `ToUnicode` maps. By default `libreoffice-pure` discovers installed system fonts; set `LIBREOFFICE_PURE_UNICODE_FONT` to a font path or OS-separated path list (`:` on Unix, `;` on Windows) for deterministic font selection. If no available font covers a required codepoint, fallible conversion APIs return `Err(LoError::Unsupported(...))` listing the missing codepoints.
+
 ## Performance
 
 10–187× faster than real LibreOffice across the full N×M conversion matrix (mean ~116× across 63 head-to-head format pairs). See the [full README](https://github.com/clark-labs-inc/libreoffice-rs#benchmarks) for benchmark details.

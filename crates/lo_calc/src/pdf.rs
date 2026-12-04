@@ -1,7 +1,9 @@
 //! PDF export of a `Workbook`. Each sheet is rendered as a tab-separated text
 //! page using `lo_core::pdf::write_text_pdf`.
 
-use lo_core::{units::Length, write_text_pdf, CellAddr, CellValue, Sheet, Workbook};
+use lo_core::{
+    try_write_text_pdf, units::Length, CellAddr, CellValue, Result, Sheet, Workbook,
+};
 
 use crate::{evaluate_formula, Value};
 
@@ -40,11 +42,25 @@ fn sheet_lines(sheet: &Sheet) -> Vec<String> {
     lines
 }
 
+/// Render the workbook to PDF bytes.
+///
+/// # Panics
+///
+/// Panics if the workbook contains Unicode text that no installed font can
+/// preserve. Prefer [`try_to_pdf`] or [`crate::save_as`] when handling
+/// untrusted or arbitrary documents.
 pub fn to_pdf(workbook: &Workbook) -> Vec<u8> {
+    try_to_pdf(workbook)
+        .expect("PDF text contains Unicode that no installed font can preserve")
+}
+
+/// Fallible PDF export used by conversion APIs that must reject Unicode text
+/// when no installed font can preserve every character.
+pub fn try_to_pdf(workbook: &Workbook) -> Result<Vec<u8>> {
     let mut lines = Vec::new();
     for sheet in &workbook.sheets {
         lines.extend(sheet_lines(sheet));
         lines.push(String::new());
     }
-    write_text_pdf(&lines, Length::pt(842.0), Length::pt(595.0))
+    try_write_text_pdf(&lines, Length::pt(842.0), Length::pt(595.0))
 }

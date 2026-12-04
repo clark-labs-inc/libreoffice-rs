@@ -1,6 +1,6 @@
 //! PDF export of a `DatabaseDocument`. Each table is rendered as text rows.
 
-use lo_core::{units::Length, write_text_pdf, DatabaseDocument, DbValue};
+use lo_core::{try_write_text_pdf, units::Length, DatabaseDocument, DbValue, Result};
 
 fn db_value_to_string(value: &DbValue) -> String {
     match value {
@@ -12,7 +12,21 @@ fn db_value_to_string(value: &DbValue) -> String {
     }
 }
 
+/// Render the database to PDF bytes.
+///
+/// # Panics
+///
+/// Panics if the database contains Unicode text that no installed font can
+/// preserve. Prefer [`try_to_pdf`] or [`crate::save_as`] when handling
+/// untrusted or arbitrary documents.
 pub fn to_pdf(database: &DatabaseDocument) -> Vec<u8> {
+    try_to_pdf(database)
+        .expect("PDF text contains Unicode that no installed font can preserve")
+}
+
+/// Fallible PDF export used by conversion APIs that must reject Unicode text
+/// when no installed font can preserve every character.
+pub fn try_to_pdf(database: &DatabaseDocument) -> Result<Vec<u8>> {
     let mut lines = Vec::new();
     lines.push(database.meta.title.clone());
     lines.push(String::new());
@@ -26,5 +40,5 @@ pub fn to_pdf(database: &DatabaseDocument) -> Vec<u8> {
         }
         lines.push(String::new());
     }
-    write_text_pdf(&lines, Length::pt(842.0), Length::pt(595.0))
+    try_write_text_pdf(&lines, Length::pt(842.0), Length::pt(595.0))
 }

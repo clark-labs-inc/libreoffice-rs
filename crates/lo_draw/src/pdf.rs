@@ -1,8 +1,22 @@
 //! PDF export of a `Drawing`. Each page is summarized as text lines.
 
-use lo_core::{units::Length, write_text_pdf, DrawElement, Drawing, ShapeKind};
+use lo_core::{try_write_text_pdf, units::Length, DrawElement, Drawing, Result, ShapeKind};
 
+/// Render the drawing to PDF bytes.
+///
+/// # Panics
+///
+/// Panics if the drawing contains Unicode text that no installed font can
+/// preserve. Prefer [`try_to_pdf`] or [`crate::save_as`] when handling
+/// untrusted or arbitrary documents.
 pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
+    try_to_pdf(drawing)
+        .expect("PDF text contains Unicode that no installed font can preserve")
+}
+
+/// Fallible PDF export used by conversion APIs that must reject Unicode text
+/// when no installed font can preserve every character.
+pub fn try_to_pdf(drawing: &Drawing) -> Result<Vec<u8>> {
     let mut lines = Vec::new();
     lines.push(drawing.meta.title.clone());
     lines.push(String::new());
@@ -31,5 +45,5 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
         }
         lines.push(String::new());
     }
-    write_text_pdf(&lines, Length::pt(842.0), Length::pt(595.0))
+    try_write_text_pdf(&lines, Length::pt(842.0), Length::pt(595.0))
 }

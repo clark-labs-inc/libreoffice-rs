@@ -5,7 +5,7 @@ pub mod svg;
 
 pub use html::to_html;
 pub use import::{from_csv, from_odb_bytes, load_bytes};
-pub use pdf::to_pdf;
+pub use pdf::{to_pdf, try_to_pdf};
 pub use svg::render_svg;
 
 use std::path::Path;
@@ -63,7 +63,7 @@ pub fn save_as(database: &DatabaseDocument, format: &str) -> Result<Vec<u8>> {
     match format.to_ascii_lowercase().as_str() {
         "html" => Ok(to_html(database).into_bytes()),
         "svg" => Ok(render_svg(database).into_bytes()),
-        "pdf" => Ok(to_pdf(database)),
+        "pdf" => try_to_pdf(database),
         "odb" => {
             let tmp = std::env::temp_dir().join(format!(
                 "lo_base_{}.odb",

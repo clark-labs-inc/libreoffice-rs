@@ -1,6 +1,6 @@
 [package]
 name = "lo_math"
-version.workspace = true
+version = "0.5.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ description = "LaTeX formula parser with MathML and ODF emission"
 readme = "README.md"
 
 [dependencies]
-lo_core = { path = "../lo_core", version = "0.5.3" }
+lo_core = { path = "../lo_core", version = "0.5.5" }
 lo_zip = { path = "../lo_zip", version = "0.5.3" }
 
 [dev-dependencies]
