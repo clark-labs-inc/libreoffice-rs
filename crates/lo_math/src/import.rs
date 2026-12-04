@@ -193,10 +193,14 @@ mod tests {
     #[test]
     fn odf_import_round_trip() {
         let doc = from_latex("demo", "x^2").expect("latex");
-        let tmp = std::env::temp_dir().join("lo_math_import_test.odf");
-        lo_odf::save_formula_document(&tmp, &doc).expect("save odf");
-        let bytes = std::fs::read(&tmp).expect("read");
-        let _ = std::fs::remove_file(&tmp);
+        let mathml = to_mathml_string(&doc.root);
+        let entries = vec![
+            lo_zip::ZipEntry::new("mimetype", b"application/vnd.oasis.opendocument.formula".to_vec()),
+            lo_zip::ZipEntry::new("content.xml", mathml.into_bytes()),
+        ];
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        lo_zip::write_zip(&mut cursor, &entries).expect("save odf zip");
+        let bytes = cursor.into_inner();
         let source = load_source(&bytes, "odf").expect("import odf");
         assert!(source.contains('^') || source.contains('x'));
     }
