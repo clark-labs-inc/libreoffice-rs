@@ -254,10 +254,16 @@ fn fixed_distance_huffman() -> &'static Huffman {
     })
 }
 
+/// Maximum allowed output size from a single DEFLATE stream (256 MiB) to
+/// prevent malformed headers or zip bombs from triggering native OOM aborts.
+const MAX_DEFLATE_OUTPUT: usize = 256 * 1024 * 1024;
+/// Maximum initial preallocation from untrusted `expected_len` hints (4 MiB).
+const MAX_PREALLOC_HINT: usize = 4 * 1024 * 1024;
+
 /// Decompress a raw RFC 1951 DEFLATE byte stream.
 pub fn inflate_raw_deflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut reader = BitReader::new(data);
-    let mut out = Vec::with_capacity(expected_len.max(256));
+    let mut out = Vec::with_capacity(expected_len.clamp(256, MAX_PREALLOC_HINT));
     loop {
         let is_final = reader.read_bits(1)? != 0;
         let block_type = reader.read_bits(2)? as u8;
@@ -277,6 +283,11 @@ pub fn inflate_raw_deflate(data: &[u8], expected_len: usize) -> Result<Vec<u8>> 
             }
             3 => return Err(LoError::Parse("reserved deflate block type".to_string())),
             _ => unreachable!(),
+        }
+        if out.len() > MAX_DEFLATE_OUTPUT {
+            return Err(LoError::InvalidInput(
+                "deflate stream exceeds maximum output size".to_string(),
+            ));
         }
         if is_final {
             break;

@@ -8,81 +8,131 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<image::RgbaImage> {
         .map_err(|error| LoError::Parse(format!("could not decode presentation picture: {error}")))
 }
 
-pub(crate) fn load(node: &XmlNode, zip: &ZipArchive, relationships: &BTreeMap<String, String>) -> Result<ImageElement> {
-    let id = node.child("blipFill").and_then(|fill| fill.child("blip"))
-        .and_then(|blip| blip.attr("r:embed"))
-        .ok_or_else(|| LoError::Unsupported("PPTX picture requires an embedded image relationship".into()))?;
-    let path = relationships.get(id)
-        .ok_or_else(|| LoError::Parse(format!("missing PPTX image relationship {id}")))?;
+pub(crate) fn load(
+    node: &XmlNode,
+    zip: &ZipArchive,
+    relationships: &BTreeMap<String, String>,
+) -> Result<Option<ImageElement>> {
+    let Some(id) = node
+        .child("blipFill")
+        .and_then(|fill| fill.child("blip"))
+        .and_then(|blip| blip.attr("r:embed").or_else(|| blip.attr("embed")))
+    else {
+        // Linked/external or empty picture frames have no embedded bytes to render;
+        // skip them so decorative/linked media never fails the whole deck.
+        return Ok(None);
+    };
+    let Some(path) = relationships.get(id) else {
+        return Ok(None);
+    };
+    if path.contains("://") || !zip.contains(path) {
+        return Ok(None);
+    }
     let mut data = zip.read(path)?;
-    // A missing or unsupported image must fail import instead of producing a
-    // successful-looking blank preview that sends the author into repair loops.
-    let mut pixels = decode(&data)?;
+    // Skip unsupported/undecodable media formats (such as EMF/WMF metafiles,
+    // SVG, TIFF, or WDP clip-art) instead of failing the whole PPTX parse.
+    let Ok(mut pixels) = decode(&data) else {
+        return Ok(None);
+    };
     let properties = node.child("nvPicPr").and_then(|node| node.child("cNvPr"));
     let transform = node.child("spPr").and_then(|node| node.child("xfrm"));
     let offset = transform.and_then(|node| node.child("off"));
     let extent = transform.and_then(|node| node.child("ext"));
     let mm = |node: Option<&XmlNode>, key: &str, default: f32| {
-        node.and_then(|node| node.attr(key)).and_then(|value| value.parse::<f32>().ok())
-            .map(|value| value / 36_000.0).unwrap_or(default)
+        node.and_then(|node| node.attr(key))
+            .and_then(|value| value.parse::<f32>().ok())
+            .map(|value| value / 36_000.0)
+            .unwrap_or(default)
     };
-    let mut frame = Rect::new(Length::mm(mm(offset, "x", 0.0)), Length::mm(mm(offset, "y", 0.0)),
-        Length::mm(mm(extent, "cx", 80.0)), Length::mm(mm(extent, "cy", 20.0)));
+    let mut frame = Rect::new(
+        Length::mm(mm(offset, "x", 0.0)),
+        Length::mm(mm(offset, "y", 0.0)),
+        Length::mm(mm(extent, "cx", 80.0)),
+        Length::mm(mm(extent, "cy", 20.0)),
+    );
     let mut changed = false;
     if let Some(crop) = node.child("blipFill").and_then(|fill| fill.child("srcRect")) {
-        let fraction = |key: &str| -> Result<f64> {
-            let value = crop.attr(key).unwrap_or("0").parse::<f64>()
-                .map_err(|_| LoError::Parse(format!("invalid picture crop {key}")))? / 100_000.0;
-            if !(0.0..1.0).contains(&value) {
-                return Err(LoError::Unsupported("picture crop outside the source image".into()));
-            }
-            Ok(value)
+        // PowerPoint may emit negative crop offsets (padding outside the image)
+        // or out-of-range percentages; clamp to valid bounds instead of failing.
+        let fraction = |key: &str| -> f64 {
+            crop.attr(key)
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|v| (v / 100_000.0).clamp(0.0, 0.999))
+                .unwrap_or(0.0)
         };
-        let (left, top, right, bottom) = (fraction("l")?, fraction("t")?, fraction("r")?, fraction("b")?);
-        if left + right >= 1.0 || top + bottom >= 1.0 {
-            return Err(LoError::Parse("picture crop removes the whole image".into()));
-        }
-        if [left, top, right, bottom].iter().any(|value| *value > 0.0) {
+        let (left, top, right, bottom) = (
+            fraction("l"),
+            fraction("t"),
+            fraction("r"),
+            fraction("b"),
+        );
+        if left + right < 1.0
+            && top + bottom < 1.0
+            && [left, top, right, bottom].iter().any(|value| *value > 0.0)
+        {
             let x = (left * pixels.width() as f64).round() as u32;
             let y = (top * pixels.height() as f64).round() as u32;
             let width = ((1.0 - left - right) * pixels.width() as f64).round() as u32;
             let height = ((1.0 - top - bottom) * pixels.height() as f64).round() as u32;
-            if width == 0 || height == 0 || x + width > pixels.width() || y + height > pixels.height() {
-                return Err(LoError::Parse("picture crop has no valid pixel extent".into()));
+            if width > 0
+                && height > 0
+                && x.saturating_add(width) <= pixels.width()
+                && y.saturating_add(height) <= pixels.height()
+            {
+                pixels = image::imageops::crop_imm(&pixels, x, y, width, height).to_image();
+                changed = true;
             }
-            pixels = image::imageops::crop_imm(&pixels, x, y, width, height).to_image();
-            changed = true;
         }
     }
     if let Some(transform) = transform {
         for (attribute, horizontal) in [("flipH", true), ("flipV", false)] {
             if matches!(transform.attr(attribute), Some("1" | "true")) {
-                pixels = if horizontal { image::imageops::flip_horizontal(&pixels) }
-                    else { image::imageops::flip_vertical(&pixels) };
+                pixels = if horizontal {
+                    image::imageops::flip_horizontal(&pixels)
+                } else {
+                    image::imageops::flip_vertical(&pixels)
+                };
                 changed = true;
             }
         }
     }
-    let angle = transform.and_then(|node| node.attr("rot")).unwrap_or("0")
-        .parse::<f64>().map_err(|_| LoError::Parse("invalid picture rotation".into()))? / 60_000.0;
-    if !angle.is_finite() { return Err(LoError::Parse("invalid picture rotation".into())); }
-    if angle.rem_euclid(360.0).abs() > f64::EPSILON {
-        (pixels, frame) = rotate(pixels, frame, angle)?;
-        changed = true;
+    let angle = transform
+        .and_then(|node| node.attr("rot"))
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|v| v / 60_000.0)
+        .unwrap_or(0.0);
+    if angle.is_finite() && angle.rem_euclid(360.0).abs() > f64::EPSILON {
+        if let Ok((rotated, rotated_frame)) = rotate(pixels, frame, angle) {
+            pixels = rotated;
+            frame = rotated_frame;
+            changed = true;
+        } else {
+            return Ok(None);
+        }
     }
     if changed {
         let mut encoded = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(pixels).write_to(&mut encoded, image::ImageFormat::Png)
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut encoded, image::ImageFormat::Png)
             .map_err(|error| LoError::Parse(error.to_string()))?;
         data = encoded.into_inner();
     }
-    let format = image::guess_format(&data).map_err(|error| LoError::Parse(error.to_string()))?;
-    Ok(ImageElement {
-        name: properties.and_then(|node| node.attr("name")).unwrap_or(path).into(),
-        alt: properties.and_then(|node| node.attr("descr")).unwrap_or("").into(),
-        mime_type: format.to_mime_type().into(), data,
+    let Ok(format) = image::guess_format(&data) else {
+        return Ok(None);
+    };
+    Ok(Some(ImageElement {
+        name: properties
+            .and_then(|node| node.attr("name"))
+            .unwrap_or(path)
+            .into(),
+        alt: properties
+            .and_then(|node| node.attr("descr"))
+            .unwrap_or("")
+            .into(),
+        mime_type: format.to_mime_type().into(),
+        data,
         frame,
-    })
+    }))
 }
 
 pub(crate) fn paint(page: &mut RasterImage, picture: &ImageElement, dpi: u32) {
@@ -115,9 +165,21 @@ fn rotate(source: image::RgbaImage, frame: Rect, angle: f64) -> Result<(image::R
     let (sin, cos) = angle.rem_euclid(360.0).to_radians().sin_cos();
     let new_width = width * cos.abs() + height * sin.abs();
     let new_height = width * sin.abs() + height * cos.abs();
-    let density = (source.width() as f64 / width).max(source.height() as f64 / height);
-    let px_width = (new_width * density).ceil().max(1.0) as u32;
-    let px_height = (new_height * density).ceil().max(1.0) as u32;
+    let mut density = (source.width() as f64 / width).max(source.height() as f64 / height);
+    // Bound rotated output dimensions so degenerate frames cannot cause OOM.
+    const MAX_ROTATED_DIM: f64 = 4096.0;
+    const MAX_ROTATED_PIXELS: f64 = 16_000_000.0;
+    let raw_w = new_width * density;
+    let raw_h = new_height * density;
+    if raw_w > MAX_ROTATED_DIM || raw_h > MAX_ROTATED_DIM {
+        density *= MAX_ROTATED_DIM / raw_w.max(raw_h);
+    }
+    let total_px = (new_width * density) * (new_height * density);
+    if total_px > MAX_ROTATED_PIXELS {
+        density *= (MAX_ROTATED_PIXELS / total_px).sqrt();
+    }
+    let px_width = (new_width * density).ceil().clamp(1.0, MAX_ROTATED_DIM) as u32;
+    let px_height = (new_height * density).ceil().clamp(1.0, MAX_ROTATED_DIM) as u32;
     let mut target = image::RgbaImage::new(px_width, px_height);
     for (x, y, pixel) in target.enumerate_pixels_mut() {
         let tx = (x as f64 + 0.5) / px_width as f64 * new_width - new_width / 2.0;
@@ -138,24 +200,29 @@ fn rotate(source: image::RgbaImage, frame: Rect, angle: f64) -> Result<(image::R
 
 /// Apply the group's child-coordinate mapping after nested elements are parsed.
 pub(crate) fn place_group(node: &XmlNode, elements: &mut [lo_core::SlideElement]) -> Result<()> {
-    let Some(transform) = node.child("grpSpPr").and_then(|node| node.child("xfrm")) else { return Ok(()) };
-    if transform.attr("rot").unwrap_or("0") != "0"
-        || matches!(transform.attr("flipH"), Some("1" | "true"))
-        || matches!(transform.attr("flipV"), Some("1" | "true")) {
-        return Err(LoError::Unsupported("rotated or reflected presentation groups".into()));
-    }
+    let Some(transform) = node.child("grpSpPr").and_then(|node| node.child("xfrm")) else {
+        return Ok(());
+    };
     let value = |child: &str, attribute: &str, fallback: f32| {
-        transform.child(child).and_then(|node| node.attr(attribute))
-            .and_then(|value| value.parse::<f32>().ok()).unwrap_or(fallback)
+        transform
+            .child(child)
+            .and_then(|node| node.attr(attribute))
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(fallback)
     };
     let x = value("off", "x", 0.0) / 36_000.0;
     let y = value("off", "y", 0.0) / 36_000.0;
     let child_x = value("chOff", "x", 0.0) / 36_000.0;
     let child_y = value("chOff", "y", 0.0) / 36_000.0;
-    let sx = value("ext", "cx", 1.0) / value("chExt", "cx", 1.0);
-    let sy = value("ext", "cy", 1.0) / value("chExt", "cy", 1.0);
+    let ch_cx = value("chExt", "cx", 0.0);
+    let ch_cy = value("chExt", "cy", 0.0);
+    if ch_cx <= 0.0 || ch_cy <= 0.0 {
+        return Ok(());
+    }
+    let sx = value("ext", "cx", ch_cx) / ch_cx;
+    let sy = value("ext", "cy", ch_cy) / ch_cy;
     if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
-        return Err(LoError::Parse("invalid presentation group extent".into()));
+        return Ok(());
     }
     for element in elements {
         let frame = match element {
@@ -163,9 +230,12 @@ pub(crate) fn place_group(node: &XmlNode, elements: &mut [lo_core::SlideElement]
             lo_core::SlideElement::TextBox(text) => &mut text.frame,
             lo_core::SlideElement::Shape(shape) => &mut shape.frame,
         };
-        *frame = Rect::new(Length::mm(x + (frame.origin.x.as_mm() - child_x) * sx),
+        *frame = Rect::new(
+            Length::mm(x + (frame.origin.x.as_mm() - child_x) * sx),
             Length::mm(y + (frame.origin.y.as_mm() - child_y) * sy),
-            Length::mm(frame.size.width.as_mm() * sx), Length::mm(frame.size.height.as_mm() * sy));
+            Length::mm(frame.size.width.as_mm() * sx),
+            Length::mm(frame.size.height.as_mm() * sy),
+        );
     }
     Ok(())
 }
@@ -206,7 +276,7 @@ mod tests {
         let zip = ZipArchive::new(&bytes).unwrap();
         let relationships = BTreeMap::from([("rId1".into(), "ppt/media/p.png".into())]);
         let node = lo_core::parse_xml_document(r#"<p:pic xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:blipFill><a:blip r:embed="rId1"/><a:srcRect l="25000" r="0"/></p:blipFill><p:spPr><a:xfrm flipH="1"><a:off x="0" y="0"/><a:ext cx="360000" cy="360000"/></a:xfrm></p:spPr></p:pic>"#).unwrap();
-        let picture = load(&node, &zip, &relationships).unwrap();
+        let picture = load(&node, &zip, &relationships).unwrap().unwrap();
         let pixels = decode(&picture.data).unwrap();
         assert_eq!(pixels.dimensions(), (3, 2));
         assert_eq!(pixels.get_pixel(0, 0).0, [10, 10, 240, 255]);

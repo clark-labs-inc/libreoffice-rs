@@ -324,13 +324,11 @@ fn walk_pptx_sp_tree(
                 walk_pptx_sp_tree(child, slide, title_set, zip, relationships)?;
                 crate::pictures::place_group(child, &mut slide.elements[start..])?;
             }
-            "pic" => slide
-                .elements
-                .push(SlideElement::Image(crate::pictures::load(
-                    child,
-                    zip,
-                    relationships,
-                )?)),
+            "pic" => {
+                if let Some(image) = crate::pictures::load(child, zip, relationships)? {
+                    slide.elements.push(SlideElement::Image(image));
+                }
+            }
             "graphicFrame" => {
                 if graphic_frame_has_chart(child) {
                     continue;

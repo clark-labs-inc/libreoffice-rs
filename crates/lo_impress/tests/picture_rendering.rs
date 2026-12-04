@@ -82,3 +82,62 @@ fn jpeg_is_embedded_without_reencoding() {
         assert!((*actual as i16 - expected as i16).abs() <= 5);
     }
 }
+
+#[test]
+fn pptx_with_emf_wmf_linked_pictures_negative_crop_and_rotated_group_succeeds() {
+    // Regression test for issue #5: real-world PPTX decks carry EMF/WMF metafiles,
+    // linked blips, negative srcRect padding, and rotated groups. Unrenderable media
+    // must be skipped cleanly without failing the slide deck conversion.
+    let fake_emf = b"\x01\x00\x00\x00\x6c\x00\x00\x00 EMF header bytes".to_vec();
+    let fake_wmf = b"\xd7\xcd\xc6\x9a\x00\x00 WMF header bytes".to_vec();
+    let entries = vec![
+        ZipEntry::new(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#.to_vec(),
+        ),
+        ZipEntry::new(
+            "ppt/_rels/presentation.xml.rels",
+            br#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>"#.to_vec(),
+        ),
+        ZipEntry::new(
+            "ppt/slides/slide1.xml",
+            br#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:cSld><p:spTree>
+                <p:sp><p:spPr><a:xfrm><a:off x="360000" y="360000"/><a:ext cx="7200000" cy="720000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Real Estate Summary</a:t></a:r></a:p></p:txBody></p:sp>
+                <p:pic><p:nvPicPr><p:cNvPr id="2" name="image1.png"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:srcRect l="-5000" t="0" r="0" b="0"/></p:blipFill><p:spPr><a:xfrm><a:off x="360000" y="1440000"/><a:ext cx="1440000" cy="1440000"/></a:xfrm></p:spPr></p:pic>
+                <p:pic><p:nvPicPr><p:cNvPr id="3" name="image2.emf"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/></p:blipFill><p:spPr><a:xfrm><a:off x="2160000" y="1440000"/><a:ext cx="1440000" cy="1440000"/></a:xfrm></p:spPr></p:pic>
+                <p:pic><p:nvPicPr><p:cNvPr id="4" name="image3.wmf"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId4"/></p:blipFill><p:spPr><a:xfrm><a:off x="3960000" y="1440000"/><a:ext cx="1440000" cy="1440000"/></a:xfrm></p:spPr></p:pic>
+                <p:pic><p:nvPicPr><p:cNvPr id="5" name="linked.png"/></p:nvPicPr><p:blipFill><a:blip r:link="rId5"/></p:blipFill><p:spPr><a:xfrm><a:off x="5760000" y="1440000"/><a:ext cx="1440000" cy="1440000"/></a:xfrm></p:spPr></p:pic>
+                <p:grpSp><p:grpSpPr><a:xfrm rot="5400000"><a:off x="360000" y="3600000"/><a:ext cx="1440000" cy="720000"/><a:chOff x="0" y="0"/><a:chExt cx="1440000" cy="720000"/></a:xfrm></p:grpSpPr><p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1440000" cy="720000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Grouped Callout</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>
+            </p:spTree></p:cSld></p:sld>"#.to_vec(),
+        ),
+        ZipEntry::new(
+            "ppt/slides/_rels/slide1.xml.rels",
+            br#"<Relationships>
+                <Relationship Id="rId2" Target="../media/image1.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>
+                <Relationship Id="rId3" Target="../media/image2.emf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>
+                <Relationship Id="rId4" Target="../media/image3.wmf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>
+                <Relationship Id="rId5" Target="https://example.com/linked.png" TargetMode="External" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>
+            </Relationships>"#.to_vec(),
+        ),
+        ZipEntry::new("ppt/media/image1.png", picture().data),
+        ZipEntry::new("ppt/media/image2.emf", fake_emf),
+        ZipEntry::new("ppt/media/image3.wmf", fake_wmf),
+    ];
+    let pptx = ooxml_package(&entries).expect("package pptx");
+    let loaded = lo_impress::from_pptx_bytes("emf-deck", &pptx).expect("PPTX with EMF/WMF must parse");
+    // Valid PNG image + two textboxes survived; EMF/WMF/linked pictures were skipped cleanly.
+    let image_count = loaded.slides[0]
+        .elements
+        .iter()
+        .filter(|e| matches!(e, SlideElement::Image(_)))
+        .count();
+    assert_eq!(image_count, 1, "valid PNG must be preserved while EMF/WMF/linked are skipped");
+    let pdf = lo_impress::try_to_pdf(&loaded).expect("PDF conversion must succeed");
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(pdf.windows(b"/Subtype /Image".len()).any(|w| w == b"/Subtype /Image"));
+    let parsed = lo_core::parse_pdf(&pdf).expect("parse pdf");
+    let text = parsed.extract_text();
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(normalized.contains("Real Estate Summary"), "{text}");
+    assert!(normalized.contains("Grouped Callout"), "{text}");
+}

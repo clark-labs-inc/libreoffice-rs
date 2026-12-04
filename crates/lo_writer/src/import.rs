@@ -1515,6 +1515,7 @@ fn parse_odt_table(table: &XmlNode, styles: &BTreeMap<String, StyleProps>) -> Ta
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(1);
         let mut cells: Vec<TableCell> = Vec::new();
+        let mut row_has_text = false;
         for cell in row
             .child_nodes()
             .filter(|child| matches!(child.local_name(), "table-cell" | "covered-table-cell"))
@@ -1530,18 +1531,26 @@ fn parse_odt_table(table: &XmlNode, styles: &BTreeMap<String, StyleProps>) -> Ta
             {
                 let para =
                     build_paragraph(parse_odt_inline(paragraph, styles, &SpanStyle::default()));
+                if !para.to_plain_text().trim().is_empty() {
+                    row_has_text = true;
+                }
                 paragraphs.push(para);
             }
             if paragraphs.is_empty() {
                 paragraphs.push(Paragraph::default());
             }
-            for _ in 0..repeat_cols {
+            let capped_cols = repeat_cols.min(256);
+            for _ in 0..capped_cols {
                 cells.push(TableCell {
                     paragraphs: paragraphs.clone(),
                 });
             }
         }
-        for _ in 0..repeat_rows {
+        if !row_has_text && repeat_rows > 16 {
+            continue;
+        }
+        let capped_rows = repeat_rows.min(10_000);
+        for _ in 0..capped_rows {
             rows.push(TableRow {
                 cells: cells.clone(),
             });
