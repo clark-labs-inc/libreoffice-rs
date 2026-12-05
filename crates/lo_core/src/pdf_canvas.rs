@@ -619,27 +619,38 @@ impl PdfDocument {
             } else {
                 String::new()
             };
-            let filter = if image.jpeg {
-                " /Filter /DCTDecode"
+            let (filter, stream_bytes): (&str, std::borrow::Cow<'_, [u8]>) = if image.jpeg {
+                (" /Filter /DCTDecode", std::borrow::Cow::Borrowed(&image.bytes))
             } else {
-                ""
+                let compressed = crate::deflate::compress_zlib_fast(&image.bytes);
+                if compressed.len() < image.bytes.len() {
+                    (" /Filter /FlateDecode", std::borrow::Cow::Owned(compressed))
+                } else {
+                    ("", std::borrow::Cow::Borrowed(&image.bytes))
+                }
             };
             let mut object = format!(
                 "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8{filter}{mask} /Length {} >>\nstream\n",
-                image.width, image.height, image.bytes.len()
+                image.width, image.height, stream_bytes.len()
             ).into_bytes();
-            object.extend_from_slice(&image.bytes);
+            object.extend_from_slice(&stream_bytes);
             object.extend_from_slice(b"\nendstream");
             objects.push(object);
         }
         for image in &self.images {
             if let Some(alpha) = &image.alpha {
+                let compressed = crate::deflate::compress_zlib_fast(alpha);
+                let (filter, stream_bytes): (&str, &[u8]) = if compressed.len() < alpha.len() {
+                    (" /Filter /FlateDecode", &compressed)
+                } else {
+                    ("", alpha)
+                };
                 let mut object = format!(
-                    "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n",
-                    image.width, image.height, alpha.len()
+                    "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8{filter} /Length {} >>\nstream\n",
+                    image.width, image.height, stream_bytes.len()
                 )
                 .into_bytes();
-                object.extend_from_slice(alpha);
+                object.extend_from_slice(stream_bytes);
                 object.extend_from_slice(b"\nendstream");
                 objects.push(object);
             }

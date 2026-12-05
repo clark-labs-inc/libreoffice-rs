@@ -52,11 +52,16 @@ pub fn render_pages(presentation: &Presentation, dpi: u32) -> Vec<RasterImage> {
                         parse_hex_color(&text_box.style.foreground, Rgba::BLACK)
                     };
                     let pad = mm_to_px(text_box.style.padding.as_mm(), dpi).max(4);
-                    let font_px = if h > 60 { 16 } else if h > 28 { 14 } else { 12 };
+                    let font_px = text_box
+                        .style
+                        .font_size_pt
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|pt| ((pt / 72.0) * dpi as f32).round().clamp(8.0, 96.0) as i32)
+                        .unwrap_or(if h > 60 { 16 } else if h > 28 { 14 } else { 12 });
                     let lines = wrap_text(&page, &text_box.text, font_px, w - pad * 2);
                     let mut ty = y + pad;
                     for line in lines.into_iter().take(((h - pad * 2) / (font_px + 3)).max(1) as usize) {
-                        page.draw_text(x + pad, ty, font_px, fg, &line, false);
+                        page.draw_text(x + pad, ty, font_px, fg, &line, text_box.style.bold);
                         ty += font_px + 3;
                     }
                 }

@@ -10,5 +10,5 @@ description = "LaTeX formula parser with MathML and ODF emission"
 readme = "README.md"
 
 [dependencies]
-lo_core = { path = "../lo_core", version = "0.7.0" }
-lo_zip = { path = "../lo_zip", version = "0.7.0" }
+lo_core = { path = "../lo_core", version = "0.8.0" }
+lo_zip = { path = "../lo_zip", version = "0.8.0" }

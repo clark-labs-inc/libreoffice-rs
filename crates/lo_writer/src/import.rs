@@ -1067,6 +1067,12 @@ fn parse_docx_run(
             // document order (matching what Word and pdftotext show).
             "footnoteReference" => text.push_str("\u{f001}"),
             "endnoteReference" => text.push_str("\u{f002}"),
+            // Word text boxes live inside `<mc:AlternateContent><mc:Choice>`
+            // (`<w:drawing>...<w:txbxContent>`) or `<w:pict>...<w:txbxContent>`.
+            // Prefer Choice over Fallback to avoid duplicating text box content.
+            "AlternateContent" | "drawing" | "pict" => {
+                collect_docx_textbox_text(child, &mut text);
+            }
             _ => {}
         }
     }
@@ -1077,6 +1083,40 @@ fn parse_docx_run(
         text = text.to_uppercase();
     }
     Some(StyledSpan { text, style })
+}
+
+fn collect_docx_textbox_text(node: &XmlNode, out: &mut String) {
+    match node.local_name() {
+        "AlternateContent" => {
+            if let Some(choice) = node.child("Choice") {
+                collect_docx_textbox_text(choice, out);
+            } else if let Some(fallback) = node.child("Fallback") {
+                collect_docx_textbox_text(fallback, out);
+            }
+        }
+        "txbxContent" => {
+            let mut parts = Vec::new();
+            for p in node.children_named("p") {
+                let mut texts = Vec::new();
+                collect_w_text_nodes(p, &mut texts);
+                let line = texts.concat();
+                if !line.trim().is_empty() {
+                    parts.push(line);
+                }
+            }
+            if !parts.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(&parts.join("\n"));
+            }
+        }
+        _ => {
+            for child in node.child_nodes() {
+                collect_docx_textbox_text(child, out);
+            }
+        }
+    }
 }
 
 fn parse_ooxml_toggle(node: &XmlNode) -> bool {
@@ -1674,5 +1714,36 @@ mod tests {
             Inline::Styled { text, style, .. }
                 if text == "LOUD" && style.bold && style.italic && style.color == "#4F81BD"
         ));
+    }
+
+    #[test]
+    fn docx_alternate_content_textbox_extracted_once() {
+        let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+          <w:body>
+            <w:p>
+              <w:r>
+                <mc:AlternateContent>
+                  <mc:Choice Requires="wps">
+                    <w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Datum plane</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing>
+                  </mc:Choice>
+                  <mc:Fallback>
+                    <w:pict><v:textbox xmlns:v="urn:schemas-microsoft-com:vml"><w:txbxContent><w:p><w:r><w:t>Datum plane</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict>
+                  </mc:Fallback>
+                </mc:AlternateContent>
+              </w:r>
+            </w:p>
+          </w:body>
+        </w:document>"#;
+        let entries = vec![lo_zip::ZipEntry::new(
+            "word/document.xml",
+            doc_xml.as_bytes().to_vec(),
+        )];
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        lo_zip::write_zip(&mut cursor, &entries).expect("zip");
+        let doc = from_docx_bytes("tb", &cursor.into_inner()).expect("parse docx");
+        let text = crate::to_plain_text(&doc);
+        assert_eq!(text.matches("Datum plane").count(), 1, "{text}");
     }
 }

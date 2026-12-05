@@ -697,6 +697,12 @@ fn walk_pptx_template_tree(
                         if tb_style.foreground.is_empty() {
                             tb_style.foreground = fb.textbox_style.foreground.clone();
                         }
+                        if tb_style.font_size_pt.is_none() {
+                            tb_style.font_size_pt = fb.textbox_style.font_size_pt;
+                        }
+                        if !tb_style.bold {
+                            tb_style.bold = fb.textbox_style.bold;
+                        }
                     }
                     placeholders.push(PlaceholderTemplate {
                         ph_type: ph_type.clone(),
@@ -894,6 +900,8 @@ struct OdpStyleMap {
     graphic_stroke: BTreeMap<String, String>,
     graphic_stroke_w: BTreeMap<String, u16>,
     text_color: BTreeMap<String, String>,
+    text_size_pt: BTreeMap<String, f32>,
+    text_bold: BTreeMap<String, bool>,
 }
 
 impl OdpStyleMap {
@@ -937,6 +945,17 @@ impl OdpStyleMap {
                     if let Some(props) = style.child("text-properties") {
                         if let Some(color) = props.attr("color").and_then(normalize_hex_color) {
                             self.text_color.insert(name.to_string(), color);
+                        }
+                        if let Some(sz) = props
+                            .attr("font-size")
+                            .and_then(|v| v.trim().strip_suffix("pt"))
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            self.text_size_pt.insert(name.to_string(), sz);
+                        }
+                        if props.attr("font-weight") == Some("bold") {
+                            self.text_bold.insert(name.to_string(), true);
                         }
                     }
                 }
@@ -1286,6 +1305,12 @@ fn parse_pptx_shape_into(
         if textbox_style.foreground.is_empty() {
             textbox_style.foreground = ph.textbox_style.foreground.clone();
         }
+        if textbox_style.font_size_pt.is_none() {
+            textbox_style.font_size_pt = ph.textbox_style.font_size_pt;
+        }
+        if !textbox_style.bold {
+            textbox_style.bold = ph.textbox_style.bold;
+        }
     }
     if matches!(placeholder, "title" | "ctrTitle" | "subTitle") && !paragraphs.is_empty() {
         slide.name = paragraphs.join(" ");
@@ -1427,22 +1452,50 @@ fn parse_pptx_textbox_style(shape: &XmlNode, colors: &ColorContext) -> TextBoxSt
         }
     }
     if let Some(tx_body) = shape.child("txBody") {
-        // Look for the first run's explicit text color if present.
         let mut rprs = Vec::new();
         tx_body.descendants_named("rPr", &mut rprs);
-        for rpr in rprs {
-            if let Some(fg) = rpr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
-                style.foreground = fg;
-                break;
-            }
-        }
-        if style.foreground.is_empty() {
-            let mut def_rprs = Vec::new();
-            tx_body.descendants_named("defRPr", &mut def_rprs);
-            for rpr in def_rprs {
+        for rpr in &rprs {
+            if style.foreground.is_empty() {
                 if let Some(fg) = rpr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
                     style.foreground = fg;
-                    break;
+                }
+            }
+            if style.font_size_pt.is_none() {
+                if let Some(sz) = rpr
+                    .attr("sz")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(|v| v / 100.0)
+                    .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 200.0)
+                {
+                    style.font_size_pt = Some(sz);
+                }
+            }
+            if !style.bold && matches!(rpr.attr("b"), Some("1" | "true")) {
+                style.bold = true;
+            }
+        }
+        if style.foreground.is_empty() || style.font_size_pt.is_none() || !style.bold {
+            let mut def_rprs = Vec::new();
+            tx_body.descendants_named("defRPr", &mut def_rprs);
+            for rpr in &def_rprs {
+                if style.foreground.is_empty() {
+                    if let Some(fg) = rpr.child("solidFill").and_then(|n| resolve_color(n, colors))
+                    {
+                        style.foreground = fg;
+                    }
+                }
+                if style.font_size_pt.is_none() {
+                    if let Some(sz) = rpr
+                        .attr("sz")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .map(|v| v / 100.0)
+                        .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 200.0)
+                    {
+                        style.font_size_pt = Some(sz);
+                    }
+                }
+                if !style.bold && matches!(rpr.attr("b"), Some("1" | "true")) {
+                    style.bold = true;
                 }
             }
         }
@@ -1679,15 +1732,22 @@ fn parse_odp_frame(
     };
     let mut paragraphs = Vec::new();
     let mut foreground = String::new();
+    let mut font_size_pt: Option<f32> = None;
+    let mut bold = false;
     for child in text_box.child_nodes() {
         match child.local_name() {
             "p" | "h" => {
-                if foreground.is_empty() {
-                    if let Some(color) = child
-                        .attr("style-name")
-                        .and_then(|s| styles.text_color.get(s))
-                    {
-                        foreground = color.clone();
+                if let Some(sn) = child.attr("style-name") {
+                    if foreground.is_empty() {
+                        if let Some(color) = styles.text_color.get(sn) {
+                            foreground = color.clone();
+                        }
+                    }
+                    if font_size_pt.is_none() {
+                        font_size_pt = styles.text_size_pt.get(sn).copied();
+                    }
+                    if !bold && styles.text_bold.get(sn).copied().unwrap_or(false) {
+                        bold = true;
                     }
                 }
                 let text = child.text_content();
@@ -1698,11 +1758,17 @@ fn parse_odp_frame(
             "list" => {
                 for item in child.children_named("list-item") {
                     for p in item.children_named("p") {
-                        if foreground.is_empty() {
-                            if let Some(color) =
-                                p.attr("style-name").and_then(|s| styles.text_color.get(s))
-                            {
-                                foreground = color.clone();
+                        if let Some(sn) = p.attr("style-name") {
+                            if foreground.is_empty() {
+                                if let Some(color) = styles.text_color.get(sn) {
+                                    foreground = color.clone();
+                                }
+                            }
+                            if font_size_pt.is_none() {
+                                font_size_pt = styles.text_size_pt.get(sn).copied();
+                            }
+                            if !bold && styles.text_bold.get(sn).copied().unwrap_or(false) {
+                                bold = true;
                             }
                         }
                         let text = p.text_content();
@@ -1729,6 +1795,8 @@ fn parse_odp_frame(
     let mut style = TextBoxStyle::default();
     style.background = background;
     style.foreground = foreground;
+    style.font_size_pt = font_size_pt;
+    style.bold = bold;
     elements.push(SlideElement::TextBox(TextBox {
         frame: rect,
         text: paragraphs.join("\n"),

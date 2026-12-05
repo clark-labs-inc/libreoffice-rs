@@ -32,6 +32,40 @@ fn picture_pixels_are_embedded_in_pdf() {
 }
 
 #[test]
+fn large_png_picture_in_pdf_uses_flate_compression() {
+    let mut deck = Presentation::new("Compressed image");
+    let big = RasterImage::new(512, 512, Rgba::rgba(30, 60, 120, 255)).encode_png();
+    deck.slides.push(Slide {
+        elements: vec![SlideElement::Image(ImageElement {
+            name: "big.png".into(),
+            mime_type: "image/png".into(),
+            data: big,
+            frame: Rect::new(
+                Length::mm(0.0),
+                Length::mm(0.0),
+                Length::mm(280.0),
+                Length::mm(157.5),
+            ),
+            alt: String::new(),
+        })],
+        ..Slide::default()
+    });
+    let pdf = lo_impress::try_to_pdf(&deck).expect("pdf");
+    // Uncompressed 512x512x3 RGB is 786,432 bytes; FlateDecode compresses solid/UI
+    // images to a few kilobytes.
+    assert!(
+        pdf.windows(b"/Filter /FlateDecode".len())
+            .any(|b| b == b"/Filter /FlateDecode"),
+        "expected FlateDecode image stream"
+    );
+    assert!(
+        pdf.len() < 32_768,
+        "expected compressed PDF well under 32 KiB, got {} bytes",
+        pdf.len()
+    );
+}
+
+#[test]
 fn pptx_picture_relationship_loads_bytes_and_slide_size() {
     let entries = vec![
         ZipEntry::new("ppt/presentation.xml", br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#.to_vec()),

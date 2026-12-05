@@ -61,6 +61,8 @@ pub struct TextBoxStyle {
     pub padding: Length,
     pub background: String,
     pub foreground: String,
+    pub font_size_pt: Option<f32>,
+    pub bold: bool,
 }
 
 impl Default for TextBoxStyle {
@@ -69,6 +71,8 @@ impl Default for TextBoxStyle {
             padding: Length::mm(1.5),
             background: String::new(),
             foreground: String::new(),
+            font_size_pt: None,
+            bold: false,
         }
     }
 }

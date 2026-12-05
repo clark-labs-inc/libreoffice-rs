@@ -80,37 +80,49 @@ pub fn try_to_pdf(presentation: &Presentation) -> Result<Vec<u8>> {
                     SlideElement::Shape(shape) => {
                         let x = shape.frame.origin.x.as_pt();
                         let y_top = shape.frame.origin.y.as_pt();
-                        let w = shape.frame.size.width.as_pt().max(2.0);
-                        let h = shape.frame.size.height.as_pt().max(2.0);
+                        let w = shape.frame.size.width.as_pt().max(1.0);
+                        let h = shape.frame.size.height.as_pt().max(0.75);
                         let y_bottom = slide_h - y_top - h;
-                        let fill = parse_color(&shape.style.fill).unwrap_or((1.0, 1.0, 1.0));
-                        let stroke = parse_color(&shape.style.stroke).unwrap_or((0.0, 0.0, 0.0));
+                        let fill = parse_color(&shape.style.fill);
+                        let stroke = parse_color(&shape.style.stroke);
                         let stroke_width =
                             (shape.style.stroke_width_mm as f32 * 72.0 / 25.4).max(0.75);
                         page.line_width(stroke_width);
                         match shape.kind {
-                            ShapeKind::Rectangle => {
-                                page.rect_fill_stroke_rgb(x, y_bottom, w, h, fill, stroke);
-                            }
+                            ShapeKind::Rectangle => match (fill, stroke) {
+                                (Some(f), Some(s)) => {
+                                    page.rect_fill_stroke_rgb(x, y_bottom, w, h, f, s);
+                                }
+                                (Some(f), None) => {
+                                    page.rect_fill_rgb(x, y_bottom, w, h, f.0, f.1, f.2);
+                                }
+                                (None, Some(s)) => {
+                                    page.rect_stroke_rgb(x, y_bottom, w, h, s.0, s.1, s.2);
+                                }
+                                (None, None) => {}
+                            },
                             ShapeKind::Ellipse => {
+                                let f = fill.unwrap_or((1.0, 1.0, 1.0));
+                                let s = stroke.unwrap_or(f);
                                 page.ellipse_fill_stroke_rgb(
                                     x + w / 2.0,
                                     y_bottom + h / 2.0,
                                     w / 2.0,
                                     h / 2.0,
-                                    fill,
-                                    stroke,
+                                    f,
+                                    s,
                                 );
                             }
                             ShapeKind::Line => {
+                                let s = stroke.unwrap_or((0.0, 0.0, 0.0));
                                 page.line_rgb(
                                     x,
                                     slide_h - y_top,
                                     x + w,
                                     slide_h - y_top - h,
-                                    stroke.0,
-                                    stroke.1,
-                                    stroke.2,
+                                    s.0,
+                                    s.1,
+                                    s.2,
                                 );
                             }
                         }
@@ -145,31 +157,58 @@ fn render_text_box(page: &mut lo_core::PdfPage, slide_h: f32, text_box: &lo_core
     let x = text_box.frame.origin.x.as_pt();
     let y_top = text_box.frame.origin.y.as_pt();
     let w = text_box.frame.size.width.as_pt().max(16.0);
-    let h = text_box.frame.size.height.as_pt().max(12.0);
+    let h = text_box.frame.size.height.as_pt().max(10.0);
     let y_bottom = slide_h - y_top - h;
     let style = &text_box.style;
-    let padding = style.padding.as_pt().max(4.0);
+    let padding = style.padding.as_pt().min(h * 0.12).min(4.0).max(1.0);
     if let Some(background) = parse_color(&style.background) {
-        page.rect_fill_stroke_rgb(x, y_bottom, w, h, background, (0.75, 0.75, 0.75));
+        page.rect_fill_rgb(x, y_bottom, w, h, background.0, background.1, background.2);
     }
-    let (font, size) = pick_text_box_font(text_box.text.lines().next().unwrap_or(""), y_top, h);
+    let (default_font, default_size) =
+        pick_text_box_font(text_box.text.lines().next().unwrap_or(""), y_top, h);
+    let font = if style.bold {
+        PdfFont::HelveticaBold
+    } else if style.font_size_pt.is_some() {
+        PdfFont::Helvetica
+    } else {
+        default_font
+    };
+    let mut size = style
+        .font_size_pt
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(6.0, 96.0))
+        .unwrap_or(default_size);
     let color = parse_color(&style.foreground).unwrap_or((0.0, 0.0, 0.0));
-    let lines = wrap_text_lines(&text_box.text, w - padding * 2.0, size);
-    let mut line_y = slide_h - y_top - padding - size;
-    for line in lines {
-        if line_y < y_bottom + padding {
+    let avail_w = (w - padding * 2.0).max(12.0);
+    let avail_h = (h - padding * 2.0).max(6.0);
+    let mut lines = wrap_text_lines(&text_box.text, avail_w, size);
+    // Shrink font size smoothly when wrapped text would otherwise clip out of
+    // compact text boxes (e.g. 8-12pt labels, captions, or multi-bullet cards).
+    while size > 6.5 {
+        let needed_h = lines.len() as f32 * size * 1.15;
+        if needed_h <= avail_h + size * 0.35 {
             break;
         }
-        page.text_rgb(x + padding, line_y, size, font, &line, color.0, color.1, color.2);
-        line_y -= size * 1.2;
+        size = (size * 0.88).max(6.5);
+        lines = wrap_text_lines(&text_box.text, avail_w, size);
     }
-    if style.background.is_empty() {
-        page.rect_stroke_rgb(x, y_bottom, w, h, 0.82, 0.82, 0.82);
+    let line_step = size * 1.15;
+    let mut line_y = (slide_h - y_top - padding - size * 0.85).max(y_bottom);
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 && line_y < y_bottom - size * 0.25 {
+            break;
+        }
+        page.text_rgb(x + padding, line_y, size, font, line, color.0, color.1, color.2);
+        line_y -= line_step;
     }
 }
 
 fn pick_text_box_font(first_line: &str, y_top: f32, height: f32) -> (PdfFont, f32) {
-    if y_top < 70.0 && height <= 110.0 && first_line.chars().count() <= 80 {
+    if height < 24.0 {
+        let fitted = (height * 0.68).clamp(7.0, 14.0);
+        return (PdfFont::Helvetica, fitted);
+    }
+    if y_top < 70.0 && height >= 36.0 && height <= 115.0 && first_line.chars().count() <= 80 {
         (PdfFont::HelveticaBold, 26.0)
     } else {
         (PdfFont::Helvetica, 16.0)

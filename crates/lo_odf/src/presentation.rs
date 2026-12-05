@@ -87,22 +87,41 @@ fo:wrap-option=\"wrap\" draw:textarea-horizontal-align=\"left\" draw:textarea-ve
         name
     }
 
-    fn text_paragraph_style(&mut self, foreground: &str) -> Option<String> {
+    fn text_paragraph_style(
+        &mut self,
+        foreground: &str,
+        font_size_pt: Option<f32>,
+        bold: bool,
+    ) -> Option<String> {
         let fg = foreground.trim();
-        if fg.is_empty() {
+        let sz = font_size_pt.filter(|v| v.is_finite() && *v > 0.0);
+        if fg.is_empty() && sz.is_none() && !bold {
             return None;
         }
-        if let Some(name) = self.paragraph_styles.get(fg) {
+        let key = format!(
+            "{fg}:{}:{bold}",
+            sz.map(|v| format!("{v:.1}")).unwrap_or_default()
+        );
+        if let Some(name) = self.paragraph_styles.get(&key) {
             return Some(name.clone());
         }
         let name = format!("{}p{}", self.prefix, self.paragraph_styles.len() + 1);
+        let mut attrs = String::new();
+        if !fg.is_empty() {
+            attrs.push_str(&format!(" fo:color=\"{}\"", lo_core::escape_attr(fg)));
+        }
+        if let Some(pt) = sz {
+            attrs.push_str(&format!(" fo:font-size=\"{pt:.1}pt\""));
+        }
+        if bold {
+            attrs.push_str(" fo:font-weight=\"bold\"");
+        }
         self.defs.push(format!(
             "<style:style style:name=\"{name}\" style:family=\"paragraph\">\
-<style:text-properties fo:color=\"{}\"/>\
-</style:style>",
-            lo_core::escape_attr(fg)
+<style:text-properties{attrs}/>\
+</style:style>"
         ));
-        self.paragraph_styles.insert(fg.to_string(), name.clone());
+        self.paragraph_styles.insert(key, name.clone());
         Some(name)
     }
 
@@ -184,7 +203,11 @@ fn text_box_body(text: &str, paragraph_style: Option<&str>) -> String {
 
 fn text_box_xml(text_box: &lo_core::TextBox, styles: &mut StyleCollector) -> String {
     let gr_style = styles.textbox_graphic_style(&text_box.style.background);
-    let p_style = styles.text_paragraph_style(&text_box.style.foreground);
+    let p_style = styles.text_paragraph_style(
+        &text_box.style.foreground,
+        text_box.style.font_size_pt,
+        text_box.style.bold,
+    );
     format!(
         "<draw:frame draw:style-name=\"{gr_style}\" svg:x=\"{}\" svg:y=\"{}\" svg:width=\"{}\" svg:height=\"{}\"><draw:text-box>{}</draw:text-box></draw:frame>",
         text_box.frame.origin.x.css(),

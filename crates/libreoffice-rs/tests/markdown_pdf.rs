@@ -112,6 +112,36 @@ $$E = \frac{mc^2}{1 + alpha}$$
     }
 }
 
+fn extract_first_image_rgb_stream(pdf: &[u8]) -> Vec<u8> {
+    let marker = b"/Subtype /Image";
+    let pos = pdf
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("image xobject");
+    let rest = &pdf[pos..];
+    let stream_tag = b"stream\n";
+    let s_off = rest
+        .windows(stream_tag.len())
+        .position(|w| w == stream_tag)
+        .expect("stream start");
+    let dict = &rest[..s_off];
+    let data_start = s_off + stream_tag.len();
+    let end_tag = b"\nendstream";
+    let e_off = rest[data_start..]
+        .windows(end_tag.len())
+        .position(|w| w == end_tag)
+        .expect("stream end");
+    let raw = &rest[data_start..data_start + e_off];
+    if dict
+        .windows(b"/FlateDecode".len())
+        .any(|w| w == b"/FlateDecode")
+    {
+        lo_core::deflate::decode_flate_stream(raw).expect("inflate image stream")
+    } else {
+        raw.to_vec()
+    }
+}
+
 #[test]
 fn markdown_pdf_preserves_structure_text_and_image_xobject() {
     let fixture = fixture();
@@ -123,8 +153,9 @@ fn markdown_pdf_preserves_structure_text_and_image_xobject() {
     assert!(pdf
         .windows(b"/Im1 Do".len())
         .any(|window| window == b"/Im1 Do"));
-    assert!(pdf.windows(3).any(|window| window == [102, 87, 217]));
-    assert!(pdf.windows(3).any(|window| window == [240, 164, 68]));
+    let image_pixels = extract_first_image_rgb_stream(&pdf);
+    assert!(image_pixels.windows(3).any(|window| window == [102, 87, 217]));
+    assert!(image_pixels.windows(3).any(|window| window == [240, 164, 68]));
     assert!(pdf
         .windows(b"/Subtype /Link".len())
         .any(|window| window == b"/Subtype /Link"));
