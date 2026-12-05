@@ -321,7 +321,8 @@ impl Office {
                         style: lo_core::TextBoxStyle::default(),
                     })],
                     notes: Vec::new(),
-                chart_tokens: Vec::new(),
+                    chart_tokens: Vec::new(),
+                    ..lo_core::Slide::default()
                 });
                 DocumentBackend::Impress(p)
             }
@@ -674,9 +675,7 @@ fn execute_impress_command(
             let title = get_string(arguments, "title").unwrap_or_else(|| "Slide".to_string());
             deck.slides.push(lo_core::Slide {
                 name: title,
-                elements: Vec::new(),
-                notes: Vec::new(),
-                chart_tokens: Vec::new(),
+                ..lo_core::Slide::default()
             });
             Ok(UnoValue::Int(deck.slides.len() as i64))
         }

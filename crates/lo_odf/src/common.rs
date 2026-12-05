@@ -136,6 +136,7 @@ fn styles_root_attrs() -> Vec<(&'static str, String)> {
             "xmlns:presentation",
             "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0".to_string(),
         ),
+        ("xmlns:xlink", "http://www.w3.org/1999/xlink".to_string()),
         ("office:version", "1.3".to_string()),
     ]
 }
@@ -296,16 +297,24 @@ pub fn manifest_xml(mimetype: &str, extras: &[ExtraFile]) -> String {
     xml.finish()
 }
 
+pub fn styles_root_attrs_pub() -> Vec<(&'static str, String)> {
+    styles_root_attrs()
+}
+
 fn build_package_entries(
     mimetype: &str,
     content_xml: String,
+    custom_styles_xml: Option<String>,
     meta: &Metadata,
     extras: Vec<ExtraFile>,
 ) -> Vec<ZipEntry> {
     let mut entries = Vec::new();
     entries.push(ZipEntry::new("mimetype", mimetype.as_bytes().to_vec()));
     entries.push(ZipEntry::new("content.xml", content_xml.into_bytes()));
-    entries.push(ZipEntry::new("styles.xml", styles_xml().into_bytes()));
+    entries.push(ZipEntry::new(
+        "styles.xml",
+        custom_styles_xml.unwrap_or_else(styles_xml).into_bytes(),
+    ));
     entries.push(ZipEntry::new("meta.xml", meta_xml(meta).into_bytes()));
     entries.push(ZipEntry::new("settings.xml", settings_xml().into_bytes()));
     entries.push(ZipEntry::new(
@@ -325,7 +334,25 @@ pub fn package_document(
     meta: &Metadata,
     extras: Vec<ExtraFile>,
 ) -> Result<()> {
-    let entries = build_package_entries(mimetype, content_xml, meta, extras);
+    let entries = build_package_entries(mimetype, content_xml, None, meta, extras);
+    write_zip_file(path, &entries)
+}
+
+pub fn package_document_with_styles(
+    path: impl AsRef<Path>,
+    mimetype: &str,
+    content_xml: String,
+    custom_styles_xml: String,
+    meta: &Metadata,
+    extras: Vec<ExtraFile>,
+) -> Result<()> {
+    let entries = build_package_entries(
+        mimetype,
+        content_xml,
+        Some(custom_styles_xml),
+        meta,
+        extras,
+    );
     write_zip_file(path, &entries)
 }
 
@@ -338,7 +365,24 @@ pub fn package_document_bytes(
     meta: &Metadata,
     extras: Vec<ExtraFile>,
 ) -> Result<Vec<u8>> {
-    let entries = build_package_entries(mimetype, content_xml, meta, extras);
+    let entries = build_package_entries(mimetype, content_xml, None, meta, extras);
+    write_zip_to_vec(&entries)
+}
+
+pub fn package_document_bytes_with_styles(
+    mimetype: &str,
+    content_xml: String,
+    custom_styles_xml: String,
+    meta: &Metadata,
+    extras: Vec<ExtraFile>,
+) -> Result<Vec<u8>> {
+    let entries = build_package_entries(
+        mimetype,
+        content_xml,
+        Some(custom_styles_xml),
+        meta,
+        extras,
+    );
     write_zip_to_vec(&entries)
 }
 

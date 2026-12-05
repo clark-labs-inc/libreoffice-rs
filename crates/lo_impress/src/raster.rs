@@ -21,8 +21,16 @@ pub fn render_pages(presentation: &Presentation, dpi: u32) -> Vec<RasterImage> {
     let height = mm_to_px(presentation.page_size.height.as_mm(), dpi).max(180) as u32;
     let mut pages = Vec::new();
     for slide in &presentation.slides {
-        let mut page = RasterImage::new(width, height, Rgba::WHITE);
-        for element in &slide.elements {
+        let bg = presentation
+            .effective_background(slide)
+            .map(|hex| parse_hex_color(hex, Rgba::WHITE))
+            .unwrap_or(Rgba::WHITE);
+        let mut page = RasterImage::new(width, height, bg);
+        let master_elements: &[SlideElement] = presentation
+            .master_for_slide(slide)
+            .map(|m| m.elements.as_slice())
+            .unwrap_or(&[]);
+        for element in master_elements.iter().chain(slide.elements.iter()) {
             match element {
                 SlideElement::TextBox(text_box) => {
                     let x = mm_to_px(text_box.frame.origin.x.as_mm(), dpi);

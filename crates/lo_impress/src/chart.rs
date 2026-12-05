@@ -2196,9 +2196,8 @@ mod tests {
         let mut presentation = Presentation::new("Charts");
         presentation.slides.push(Slide {
             name: "Chart".to_string(),
-            elements: Vec::new(),
-            notes: Vec::new(),
             chart_tokens: vec![spec_to_row(&spec)],
+            ..Slide::default()
         });
         let pdf = to_pdf(&presentation);
         let text = String::from_utf8_lossy(&pdf);
@@ -2241,9 +2240,8 @@ mod tests {
         let mut pres = Presentation::new("Pct");
         pres.slides.push(Slide {
             name: "S1".to_string(),
-            elements: Vec::new(),
-            notes: Vec::new(),
             chart_tokens: vec![spec_to_row(&spec)],
+            ..Slide::default()
         });
         let pdf = to_pdf(&pres);
         let text = String::from_utf8_lossy(&pdf);
@@ -2273,9 +2271,8 @@ mod tests {
         let mut pres2 = Presentation::new("Pie");
         pres2.slides.push(Slide {
             name: "S1".to_string(),
-            elements: Vec::new(),
-            notes: Vec::new(),
             chart_tokens: vec![spec_to_row(&pie_spec)],
+            ..Slide::default()
         });
         let pdf2 = to_pdf(&pres2);
         let text2 = String::from_utf8_lossy(&pdf2);

@@ -78,6 +78,7 @@ impl ImpressBuilder {
             ],
             notes: Vec::new(),
             chart_tokens: Vec::new(),
+            ..Slide::default()
         });
         self
     }
@@ -161,6 +162,7 @@ impl ImpressBuilder {
             ],
             notes: vec!["Auto-generated diagram slide".to_string()],
             chart_tokens: Vec::new(),
+            ..Slide::default()
         });
         self
     }
@@ -201,19 +203,7 @@ pub fn save_as(presentation: &Presentation, format: &str) -> Result<Vec<u8>> {
         "md" | "markdown" => Ok(to_markdown(presentation).into_bytes()),
         "svg" => Ok(render_svg(presentation).into_bytes()),
         "pdf" => try_to_pdf(presentation),
-        "odp" => {
-            let tmp = std::env::temp_dir().join(format!(
-                "lo_impress_{}.odp",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            lo_odf::save_presentation_document(&tmp, presentation)?;
-            let bytes = std::fs::read(&tmp)?;
-            let _ = std::fs::remove_file(&tmp);
-            Ok(bytes)
-        }
+        "odp" => lo_odf::save_presentation_document_bytes(presentation),
         "pptx" => to_pptx(presentation),
         other => Err(LoError::Unsupported(format!(
             "impress format not supported: {other}"

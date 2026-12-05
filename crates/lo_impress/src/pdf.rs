@@ -38,64 +38,96 @@ pub fn try_to_pdf(presentation: &Presentation) -> Result<Vec<u8>> {
 
     for slide in &presentation.slides {
         let page_index = pdf.add_page(slide_w, slide_h);
-        let picture_resources: Vec<Option<String>> = slide
-            .elements
-            .iter()
-            .map(|element| {
-                let SlideElement::Image(picture) = element else {
-                    return None;
-                };
-                let pixels = crate::pictures::decode(&picture.data).ok()?;
-                if picture.data.starts_with(&[0xff, 0xd8, 0xff]) {
-                    Some(pdf.add_jpeg_image(pixels.width(), pixels.height(), picture.data.clone()))
-                } else {
-                    pdf.add_rgba_image(pixels.width(), pixels.height(), pixels.as_raw())
-                        .ok()
-                }
-            })
-            .collect();
-        let page = pdf.page_mut(page_index)?;
-        page.rect_fill_rgb(0.0, 0.0, slide_w, slide_h, 1.0, 1.0, 1.0);
-
-        for (element_index, element) in slide.elements.iter().enumerate() {
-            match element {
-                SlideElement::TextBox(text_box) => {
-                    render_text_box(page, slide_h, text_box);
-                }
-                SlideElement::Shape(shape) => {
-                    let x = shape.frame.origin.x.as_pt();
-                    let y_top = shape.frame.origin.y.as_pt();
-                    let w = shape.frame.size.width.as_pt().max(2.0);
-                    let h = shape.frame.size.height.as_pt().max(2.0);
-                    let y_bottom = slide_h - y_top - h;
-                    let fill = parse_color(&shape.style.fill).unwrap_or((1.0, 1.0, 1.0));
-                    let stroke = parse_color(&shape.style.stroke).unwrap_or((0.0, 0.0, 0.0));
-                    let stroke_width = (shape.style.stroke_width_mm as f32 * 72.0 / 25.4).max(0.75);
-                    page.line_width(stroke_width);
-                    match shape.kind {
-                        ShapeKind::Rectangle => {
-                            page.rect_fill_stroke_rgb(x, y_bottom, w, h, fill, stroke);
-                        }
-                        ShapeKind::Ellipse => {
-                            page.ellipse_fill_stroke_rgb(x + w / 2.0, y_bottom + h / 2.0, w / 2.0, h / 2.0, fill, stroke);
-                        }
-                        ShapeKind::Line => {
-                            page.line_rgb(x, slide_h - y_top, x + w, slide_h - y_top - h, stroke.0, stroke.1, stroke.2);
-                        }
+        let master_elements: &[SlideElement] = presentation
+            .master_for_slide(slide)
+            .map(|m| m.elements.as_slice())
+            .unwrap_or(&[]);
+        let decode_resources = |pdf: &mut PdfDocument, elements: &[SlideElement]| -> Vec<Option<String>> {
+            elements
+                .iter()
+                .map(|element| {
+                    let SlideElement::Image(picture) = element else {
+                        return None;
+                    };
+                    let pixels = crate::pictures::decode(&picture.data).ok()?;
+                    if picture.data.starts_with(&[0xff, 0xd8, 0xff]) {
+                        Some(pdf.add_jpeg_image(pixels.width(), pixels.height(), picture.data.clone()))
+                    } else {
+                        pdf.add_rgba_image(pixels.width(), pixels.height(), pixels.as_raw())
+                            .ok()
                     }
-                    page.line_width(1.0);
-                }
-                SlideElement::Image(image) => {
-                    if let Some(resource) = &picture_resources[element_index] {
-                        let width = image.frame.size.width.as_pt();
-                        let height = image.frame.size.height.as_pt();
-                        page.image(
-                            resource,
-                            image.frame.origin.x.as_pt(),
-                            slide_h - image.frame.origin.y.as_pt() - height,
-                            width,
-                            height,
-                        );
+                })
+                .collect()
+        };
+        let master_picture_resources = decode_resources(&mut pdf, master_elements);
+        let picture_resources = decode_resources(&mut pdf, &slide.elements);
+        let bg_rgb = presentation
+            .effective_background(slide)
+            .and_then(parse_color)
+            .unwrap_or((1.0, 1.0, 1.0));
+        let page = pdf.page_mut(page_index)?;
+        page.rect_fill_rgb(0.0, 0.0, slide_w, slide_h, bg_rgb.0, bg_rgb.1, bg_rgb.2);
+
+        for (elements, resources) in [
+            (master_elements, master_picture_resources.as_slice()),
+            (slide.elements.as_slice(), picture_resources.as_slice()),
+        ] {
+            for (element_index, element) in elements.iter().enumerate() {
+                match element {
+                    SlideElement::TextBox(text_box) => {
+                        render_text_box(page, slide_h, text_box);
+                    }
+                    SlideElement::Shape(shape) => {
+                        let x = shape.frame.origin.x.as_pt();
+                        let y_top = shape.frame.origin.y.as_pt();
+                        let w = shape.frame.size.width.as_pt().max(2.0);
+                        let h = shape.frame.size.height.as_pt().max(2.0);
+                        let y_bottom = slide_h - y_top - h;
+                        let fill = parse_color(&shape.style.fill).unwrap_or((1.0, 1.0, 1.0));
+                        let stroke = parse_color(&shape.style.stroke).unwrap_or((0.0, 0.0, 0.0));
+                        let stroke_width =
+                            (shape.style.stroke_width_mm as f32 * 72.0 / 25.4).max(0.75);
+                        page.line_width(stroke_width);
+                        match shape.kind {
+                            ShapeKind::Rectangle => {
+                                page.rect_fill_stroke_rgb(x, y_bottom, w, h, fill, stroke);
+                            }
+                            ShapeKind::Ellipse => {
+                                page.ellipse_fill_stroke_rgb(
+                                    x + w / 2.0,
+                                    y_bottom + h / 2.0,
+                                    w / 2.0,
+                                    h / 2.0,
+                                    fill,
+                                    stroke,
+                                );
+                            }
+                            ShapeKind::Line => {
+                                page.line_rgb(
+                                    x,
+                                    slide_h - y_top,
+                                    x + w,
+                                    slide_h - y_top - h,
+                                    stroke.0,
+                                    stroke.1,
+                                    stroke.2,
+                                );
+                            }
+                        }
+                        page.line_width(1.0);
+                    }
+                    SlideElement::Image(image) => {
+                        if let Some(resource) = &resources[element_index] {
+                            let width = image.frame.size.width.as_pt();
+                            let height = image.frame.size.height.as_pt();
+                            page.image(
+                                resource,
+                                image.frame.origin.x.as_pt(),
+                                slide_h - image.frame.origin.y.as_pt() - height,
+                                width,
+                                height,
+                            );
+                        }
                     }
                 }
             }

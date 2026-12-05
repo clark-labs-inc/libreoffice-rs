@@ -12,6 +12,7 @@ pub(crate) fn load(
     node: &XmlNode,
     zip: &ZipArchive,
     relationships: &BTreeMap<String, String>,
+    fallback_frame: Option<Rect>,
 ) -> Result<Option<ImageElement>> {
     let Some(id) = node
         .child("blipFill")
@@ -44,11 +45,21 @@ pub(crate) fn load(
             .map(|value| value / 36_000.0)
             .unwrap_or(default)
     };
+    let (def_x, def_y, def_w, def_h) = fallback_frame
+        .map(|f| {
+            (
+                f.origin.x.as_mm(),
+                f.origin.y.as_mm(),
+                f.size.width.as_mm(),
+                f.size.height.as_mm(),
+            )
+        })
+        .unwrap_or((0.0, 0.0, 80.0, 20.0));
     let mut frame = Rect::new(
-        Length::mm(mm(offset, "x", 0.0)),
-        Length::mm(mm(offset, "y", 0.0)),
-        Length::mm(mm(extent, "cx", 80.0)),
-        Length::mm(mm(extent, "cy", 20.0)),
+        Length::mm(mm(offset, "x", def_x)),
+        Length::mm(mm(offset, "y", def_y)),
+        Length::mm(mm(extent, "cx", def_w)),
+        Length::mm(mm(extent, "cy", def_h)),
     );
     let mut changed = false;
     if let Some(crop) = node.child("blipFill").and_then(|fill| fill.child("srcRect")) {
@@ -276,7 +287,7 @@ mod tests {
         let zip = ZipArchive::new(&bytes).unwrap();
         let relationships = BTreeMap::from([("rId1".into(), "ppt/media/p.png".into())]);
         let node = lo_core::parse_xml_document(r#"<p:pic xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:blipFill><a:blip r:embed="rId1"/><a:srcRect l="25000" r="0"/></p:blipFill><p:spPr><a:xfrm flipH="1"><a:off x="0" y="0"/><a:ext cx="360000" cy="360000"/></a:xfrm></p:spPr></p:pic>"#).unwrap();
-        let picture = load(&node, &zip, &relationships).unwrap().unwrap();
+        let picture = load(&node, &zip, &relationships, None).unwrap().unwrap();
         let pixels = decode(&picture.data).unwrap();
         assert_eq!(pixels.dimensions(), (3, 2));
         assert_eq!(pixels.get_pixel(0, 0).0, [10, 10, 240, 255]);
