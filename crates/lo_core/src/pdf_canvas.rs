@@ -446,26 +446,38 @@ impl PdfDocument {
         &self.pages
     }
 
+    fn push_or_reuse_image(&mut self, candidate: PdfImage) -> String {
+        if let Some(existing) = self.images.iter().position(|img| {
+            img.jpeg == candidate.jpeg
+                && img.width == candidate.width
+                && img.height == candidate.height
+                && img.bytes == candidate.bytes
+                && img.alpha == candidate.alpha
+        }) {
+            return format!("Im{}", existing + 1);
+        }
+        self.images.push(candidate);
+        format!("Im{}", self.images.len())
+    }
+
     pub fn add_rgb_image(&mut self, width: u32, height: u32, bytes: Vec<u8>) -> String {
-        self.images.push(PdfImage {
+        self.push_or_reuse_image(PdfImage {
             width,
             height,
             bytes,
             jpeg: false,
             alpha: None,
-        });
-        format!("Im{}", self.images.len())
+        })
     }
 
     pub fn add_jpeg_image(&mut self, width: u32, height: u32, bytes: Vec<u8>) -> String {
-        self.images.push(PdfImage {
+        self.push_or_reuse_image(PdfImage {
             width,
             height,
             bytes,
             jpeg: true,
             alpha: None,
-        });
-        format!("Im{}", self.images.len())
+        })
     }
 
     /// Embed RGBA pixels with a PDF soft mask, preserving transparency over
@@ -486,14 +498,13 @@ impl PdfDocument {
             alpha.push(pixel[3]);
         }
         let alpha = alpha.iter().any(|value| *value != 255).then_some(alpha);
-        self.images.push(PdfImage {
+        Ok(self.push_or_reuse_image(PdfImage {
             width,
             height,
             bytes: rgb,
             jpeg: false,
             alpha,
-        });
-        Ok(format!("Im{}", self.images.len()))
+        }))
     }
 
     pub fn finish(self) -> Vec<u8> {

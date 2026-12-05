@@ -36,31 +36,22 @@ pub fn try_to_pdf(presentation: &Presentation) -> Result<Vec<u8>> {
         return pdf.try_finish();
     }
 
+    // Cache decoded PDF image XObject names by raw image bytes across the entire
+    // deck so slide-master logos/backgrounds and repeated slide images are decoded
+    // and embedded once instead of once per slide.
+    let mut image_cache: std::collections::HashMap<&[u8], Option<String>> =
+        std::collections::HashMap::new();
+
     for slide in &presentation.slides {
         let page_index = pdf.add_page(slide_w, slide_h);
         let master_elements: &[SlideElement] = presentation
             .master_for_slide(slide)
             .map(|m| m.elements.as_slice())
             .unwrap_or(&[]);
-        let decode_resources = |pdf: &mut PdfDocument, elements: &[SlideElement]| -> Vec<Option<String>> {
-            elements
-                .iter()
-                .map(|element| {
-                    let SlideElement::Image(picture) = element else {
-                        return None;
-                    };
-                    let pixels = crate::pictures::decode(&picture.data).ok()?;
-                    if picture.data.starts_with(&[0xff, 0xd8, 0xff]) {
-                        Some(pdf.add_jpeg_image(pixels.width(), pixels.height(), picture.data.clone()))
-                    } else {
-                        pdf.add_rgba_image(pixels.width(), pixels.height(), pixels.as_raw())
-                            .ok()
-                    }
-                })
-                .collect()
-        };
-        let master_picture_resources = decode_resources(&mut pdf, master_elements);
-        let picture_resources = decode_resources(&mut pdf, &slide.elements);
+        let master_picture_resources =
+            resolve_picture_resources(&mut pdf, master_elements, &mut image_cache);
+        let picture_resources =
+            resolve_picture_resources(&mut pdf, &slide.elements, &mut image_cache);
         let bg_rgb = presentation
             .effective_background(slide)
             .and_then(parse_color)
@@ -151,6 +142,40 @@ pub fn try_to_pdf(presentation: &Presentation) -> Result<Vec<u8>> {
     }
 
     pdf.try_finish()
+}
+
+fn resolve_picture_resources<'a>(
+    pdf: &mut PdfDocument,
+    elements: &'a [SlideElement],
+    image_cache: &mut std::collections::HashMap<&'a [u8], Option<String>>,
+) -> Vec<Option<String>> {
+    elements
+        .iter()
+        .map(|element| {
+            let SlideElement::Image(picture) = element else {
+                return None;
+            };
+            if let Some(cached) = image_cache.get(picture.data.as_slice()) {
+                return cached.clone();
+            }
+            let resource = crate::pictures::decode(&picture.data)
+                .ok()
+                .and_then(|pixels| {
+                    if picture.data.starts_with(&[0xff, 0xd8, 0xff]) {
+                        Some(pdf.add_jpeg_image(
+                            pixels.width(),
+                            pixels.height(),
+                            picture.data.clone(),
+                        ))
+                    } else {
+                        pdf.add_rgba_image(pixels.width(), pixels.height(), pixels.as_raw())
+                            .ok()
+                    }
+                });
+            image_cache.insert(picture.data.as_slice(), resource.clone());
+            resource
+        })
+        .collect()
 }
 
 fn render_text_box(page: &mut lo_core::PdfPage, slide_h: f32, text_box: &lo_core::TextBox) {

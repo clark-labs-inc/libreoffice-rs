@@ -482,6 +482,65 @@ fn show_master_sp_zero_hides_master_chrome_on_slide() {
 }
 
 #[test]
+fn master_image_is_deduplicated_to_single_pdf_xobject_across_slides() {
+    // Regression test for issue #5 follow-up: a multi-slide deck sharing a
+    // slide-master PNG logo must embed the image XObject ONCE in the PDF and
+    // reference `/Im1 Do` on every slide rather than re-embedding N copies.
+    let mut deck = lo_core::Presentation::new("SharedMasterLogo");
+    deck.masters.push(lo_core::SlideMaster {
+        name: "BrandMaster".to_string(),
+        background: Some("#ffffff".to_string()),
+        elements: vec![SlideElement::Image(lo_core::ImageElement {
+            name: "logo.png".to_string(),
+            mime_type: "image/png".to_string(),
+            data: tiny_logo_png(),
+            frame: lo_core::Rect::new(
+                lo_core::Length::mm(240.0),
+                lo_core::Length::mm(10.0),
+                lo_core::Length::mm(24.0),
+                lo_core::Length::mm(24.0),
+            ),
+            alt: "Brand logo".to_string(),
+        })],
+    });
+    for i in 1..=5 {
+        deck.slides.push(lo_core::Slide {
+            name: format!("Slide {i}"),
+            master_name: "BrandMaster".to_string(),
+            elements: vec![SlideElement::TextBox(lo_core::TextBox {
+                frame: lo_core::Rect::new(
+                    lo_core::Length::mm(20.0),
+                    lo_core::Length::mm(20.0),
+                    lo_core::Length::mm(200.0),
+                    lo_core::Length::mm(20.0),
+                ),
+                text: format!("Slide {i} Headline"),
+                style: lo_core::TextBoxStyle::default(),
+            })],
+            ..lo_core::Slide::default()
+        });
+    }
+
+    let pdf = lo_impress::try_to_pdf(&deck).expect("pdf");
+    let image_xobject_count = pdf
+        .windows(b"/Subtype /Image".len())
+        .filter(|w| *w == b"/Subtype /Image")
+        .count();
+    let draw_count = pdf
+        .windows(b"/Im1 Do".len())
+        .filter(|w| *w == b"/Im1 Do")
+        .count();
+    assert_eq!(
+        image_xobject_count, 1,
+        "master image must be embedded once, not duplicated per slide"
+    );
+    assert_eq!(
+        draw_count, 5,
+        "every slide should reference the single shared /Im1 XObject"
+    );
+}
+
+#[test]
 #[ignore = "requires local LibreOffice (soffice) installation"]
 fn libreoffice_impress_renders_exported_odp_masters_and_layouts() {
     let pptx = build_issue3_pptx();

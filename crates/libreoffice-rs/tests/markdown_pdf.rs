@@ -52,9 +52,11 @@ fn fixture() -> Fixture {
     let mut image = RasterImage::new(24, 12, Rgba::rgba(102, 87, 217, 255));
     image.fill_rect(12, 0, 12, 12, Rgba::rgba(240, 164, 68, 255));
     fs::write(dir.join("chart.png"), image.encode_png()).expect("write image");
+    let mut badge = RasterImage::new(24, 12, Rgba::rgba(40, 160, 120, 255));
+    badge.fill_rect(12, 0, 12, 12, Rgba::rgba(240, 164, 68, 255));
     fs::write(
         dir.join("badge.webp"),
-        image.encode_webp().expect("encode WebP"),
+        badge.encode_webp().expect("encode WebP"),
     )
     .expect("write WebP");
     fs::write(
