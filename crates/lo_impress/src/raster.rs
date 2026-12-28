@@ -43,9 +43,23 @@ pub fn render_pages(presentation: &Presentation, dpi: u32) -> Vec<RasterImage> {
                         parse_hex_color(&text_box.style.background, Rgba::rgba(245, 245, 245, 255))
                     };
                     if bg.a > 0 {
-                        page.fill_rect(x, y, w, h, bg);
+                        if text_box.style.shape == lo_core::TextBoxShape::Ellipse {
+                            page.fill_ellipse(x + w / 2, y + h / 2, w / 2, h / 2, bg);
+                        } else {
+                            page.fill_rect(x, y, w, h, bg);
+                        }
                     }
-                    page.stroke_rect(x, y, w, h, 1, Rgba::rgba(190, 190, 190, 255));
+                    if !text_box.style.stroke.trim().is_empty() {
+                        let st = parse_hex_color(&text_box.style.stroke, Rgba::rgba(190, 190, 190, 255));
+                        let st_w = ((text_box.style.stroke_width_pt / 72.0) * dpi as f32)
+                            .round()
+                            .max(1.0) as i32;
+                        if text_box.style.shape == lo_core::TextBoxShape::Ellipse {
+                            page.stroke_ellipse(x + w / 2, y + h / 2, w / 2, h / 2, st_w, st);
+                        } else {
+                            page.stroke_rect(x, y, w, h, st_w, st);
+                        }
+                    }
                     let fg = if text_box.style.foreground.trim().is_empty() {
                         Rgba::BLACK
                     } else {
@@ -71,27 +85,32 @@ pub fn render_pages(presentation: &Presentation, dpi: u32) -> Vec<RasterImage> {
                     let w = mm_to_px(shape.frame.size.width.as_mm(), dpi).max(2);
                     let h = mm_to_px(shape.frame.size.height.as_mm(), dpi).max(2);
                     let fill = parse_hex_color(&shape.style.fill, Rgba::rgba(240, 240, 240, 255));
-                    let stroke = if shape.style.stroke.trim().is_empty() {
-                        Rgba::rgba(100, 100, 100, 255)
-                    } else {
-                        parse_hex_color(&shape.style.stroke, Rgba::rgba(100, 100, 100, 255))
-                    };
+                    let has_stroke = !shape.style.stroke.trim().is_empty();
+                    let stroke = parse_hex_color(&shape.style.stroke, Rgba::rgba(100, 100, 100, 255));
                     let line_w = mm_to_px(shape.style.stroke_width_mm.max(1) as f32, dpi).max(1);
                     match shape.kind {
                         ShapeKind::Rectangle => {
                             if !shape.style.fill.trim().is_empty() {
                                 page.fill_rect(x, y, w, h, fill);
                             }
-                            page.stroke_rect(x, y, w, h, line_w, stroke);
+                            if has_stroke {
+                                page.stroke_rect(x, y, w, h, line_w, stroke);
+                            }
                         }
                         ShapeKind::Ellipse => {
                             if !shape.style.fill.trim().is_empty() {
                                 page.fill_ellipse(x + w / 2, y + h / 2, w / 2, h / 2, fill);
                             }
-                            page.stroke_ellipse(x + w / 2, y + h / 2, w / 2, h / 2, line_w, stroke);
+                            if has_stroke {
+                                page.stroke_ellipse(x + w / 2, y + h / 2, w / 2, h / 2, line_w, stroke);
+                            }
                         }
                         ShapeKind::Line => {
-                            page.draw_line(x, y, x + w, y + h, line_w, stroke);
+                            if has_stroke {
+                                let raw_w = mm_to_px(shape.frame.size.width.as_mm(), dpi);
+                                let raw_h = mm_to_px(shape.frame.size.height.as_mm(), dpi);
+                                page.draw_line(x, y, x + raw_w, y + raw_h, line_w, stroke);
+                            }
                         }
                     }
                 }

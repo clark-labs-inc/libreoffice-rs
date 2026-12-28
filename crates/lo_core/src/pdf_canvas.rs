@@ -5,12 +5,30 @@
 //! colored text, filled/stroked rectangles, ellipses, line width, and a
 //! larger set of base fonts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::pdf::{pdf_can_encode_win_ansi, pdf_escape_win_ansi, pdf_text_string};
 use crate::pdf::pdf_from_binary_objects;
-use crate::unicode_font::{build_unicode_fonts, EmbeddedUnicodeFont};
+use crate::pdf::{pdf_can_encode_win_ansi, pdf_escape_win_ansi, pdf_text_string};
+use crate::text_shaping::{
+    measure_win_ansi_width, shape_line, ShapedLine, ShapedRun,
+};
+use crate::unicode_font::{
+    build_embedded_font_from_gids, select_font_faces, utf16be_hex_str, EmbeddedUnicodeFont,
+};
 use crate::{LoError, Result};
+
+/// Horizontal alignment relative to the anchor `x` coordinate passed to
+/// [`PdfPage::text_aligned_rgb`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PdfTextAlign {
+    /// `anchor_x` is the left edge of the rendered text.
+    #[default]
+    Left,
+    /// `anchor_x` is the horizontal center of the rendered text.
+    Center,
+    /// `anchor_x` is the right edge of the rendered text.
+    Right,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfFont {
@@ -54,7 +72,7 @@ impl PdfFont {
         }
     }
 
-    fn is_bold(self) -> bool {
+    pub(crate) fn is_bold(self) -> bool {
         matches!(
             self,
             Self::HelveticaBold
@@ -88,7 +106,12 @@ pub struct PdfPage {
 #[derive(Clone, Debug)]
 struct UnicodeText {
     text: String,
+    anchor_x: f32,
+    y: f32,
     size: f32,
+    shear: f32,
+    align: PdfTextAlign,
+    rtl_hint: Option<bool>,
 }
 
 impl PdfPage {
@@ -118,35 +141,65 @@ impl PdfPage {
         g: f32,
         b: f32,
     ) {
+        self.text_aligned_rgb(x, y, size, font, text, r, g, b, PdfTextAlign::Left, None);
+    }
+
+    /// Draw single-line text aligned to `anchor_x` (`Left`, `Center`, or `Right`)
+    /// with optional explicit BiDi direction (`rtl_hint`) for complex scripts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_aligned_rgb(
+        &mut self,
+        anchor_x: f32,
+        y: f32,
+        size: f32,
+        font: PdfFont,
+        text: &str,
+        r: f32,
+        g: f32,
+        b: f32,
+        align: PdfTextAlign,
+        rtl_hint: Option<bool>,
+    ) {
         let unicode = !pdf_can_encode_win_ansi(text);
         self.commands.push_str("BT\n");
         self.commands
             .push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
         if unicode && font.is_bold() {
-            self.commands.push_str("0.35 w\n2 Tr\n");
-        }
-        if !unicode {
-            self.commands
-                .push_str(&format!("/{} {size} Tf\n", font.resource_name()));
+            let stroke_w = (size * 0.024).clamp(0.18, 0.72);
+            self.commands.push_str(&format!(
+                "{r:.3} {g:.3} {b:.3} RG\n{stroke_w:.2} w\n2 Tr\n"
+            ));
         }
         let shear = if unicode && font.is_italic() { 0.20 } else { 0.0 };
-        self.commands
-            .push_str(&format!("1 0 {shear:.2} 1 {x:.2} {y:.2} Tm\n"));
         if unicode {
             let index = self.unicode_texts.len();
             self.unicode_texts.push(UnicodeText {
                 text: text.to_string(),
+                anchor_x,
+                y,
                 size,
+                shear,
+                align,
+                rtl_hint,
             });
             self.commands
                 .push_str(&format!("__LO_UNICODE_TEXT_{index}__\n"));
         } else {
+            let x = match align {
+                PdfTextAlign::Left => anchor_x,
+                PdfTextAlign::Center => anchor_x - measure_win_ansi_width(text, size, font) * 0.5,
+                PdfTextAlign::Right => anchor_x - measure_win_ansi_width(text, size, font),
+            };
+            self.commands
+                .push_str(&format!("/{} {size} Tf\n", font.resource_name()));
+            self.commands
+                .push_str(&format!("1 0 {shear:.2} 1 {x:.2} {y:.2} Tm\n"));
             self.commands.push('(');
             self.commands.push_str(&pdf_escape_win_ansi(text));
             self.commands.push_str(") Tj\n");
         }
         if unicode && font.is_bold() {
-            self.commands.push_str("0 Tr\n1 w\n");
+            self.commands.push_str("0 Tr\n1 w\n0 0 0 RG\n");
         }
         self.commands.push_str("ET\n0 0 0 rg\n");
     }
@@ -259,6 +312,50 @@ impl PdfPage {
         let oy = ry * kappa;
         self.commands.push_str(&format!(
             "{r:.3} {g:.3} {b:.3} RG\n{:.2} {:.2} m\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\nS\n0 0 0 RG\n",
+            cx - rx,
+            cy,
+            cx - rx,
+            cy + oy,
+            cx - ox,
+            cy + ry,
+            cx,
+            cy + ry,
+            cx + ox,
+            cy + ry,
+            cx + rx,
+            cy + oy,
+            cx + rx,
+            cy,
+            cx + rx,
+            cy - oy,
+            cx + ox,
+            cy - ry,
+            cx,
+            cy - ry,
+            cx - ox,
+            cy - ry,
+            cx - rx,
+            cy - oy,
+            cx - rx,
+            cy
+        ));
+    }
+
+    pub fn ellipse_fill_rgb(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+    ) {
+        let kappa = 0.552_284_8_f32;
+        let ox = rx * kappa;
+        let oy = ry * kappa;
+        self.commands.push_str(&format!(
+            "{r:.3} {g:.3} {b:.3} rg\n{:.2} {:.2} m\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\nf\n0 0 0 rg\n",
             cx - rx,
             cy,
             cx - rx,
@@ -522,10 +619,56 @@ impl PdfDocument {
             .flat_map(|page| page.unicode_texts.iter())
             .flat_map(|text| text.text.chars())
             .collect::<BTreeSet<_>>();
-        let unicode_fonts = if unicode_chars.is_empty() {
-            Vec::new()
+        let (unicode_fonts, shaped_pages) = if unicode_chars.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
-            build_unicode_fonts(&unicode_chars)?
+            let faces = select_font_faces(&unicode_chars)?;
+            let mut used_gids: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); faces.len()];
+            let mut gid_to_unicode: Vec<BTreeMap<u16, String>> = vec![BTreeMap::new(); faces.len()];
+            let mut all_shaped = Vec::with_capacity(self.pages.len());
+            for page in &self.pages {
+                let mut page_shaped = Vec::with_capacity(page.unicode_texts.len());
+                for item in &page.unicode_texts {
+                    let shaped = shape_line(&item.text, item.rtl_hint, &faces)?;
+                    for run in &shaped.runs {
+                        for glyph in &run.glyphs {
+                            used_gids[run.font_index].insert(glyph.old_gid);
+                            if !glyph.cluster_text.is_empty() {
+                                // Emit RTL multi-codepoint ligatures (such as Arabic Lam-Alef
+                                // `لا`) in visual left-to-right codepoint order so PDF
+                                // extractors' visual-to-logical BiDi pass restores the exact
+                                // logical sequence.
+                                let cmap_text = if run.is_rtl
+                                    && glyph.cluster_text.chars().count() > 1
+                                {
+                                    glyph.cluster_text.chars().rev().collect()
+                                } else {
+                                    glyph.cluster_text.clone()
+                                };
+                                gid_to_unicode[run.font_index]
+                                    .entry(glyph.old_gid)
+                                    .or_insert(cmap_text);
+                            }
+                        }
+                    }
+                    page_shaped.push(shaped);
+                }
+                all_shaped.push(page_shaped);
+            }
+            let mut embedded = Vec::with_capacity(faces.len());
+            for (idx, face) in faces.iter().enumerate() {
+                if used_gids[idx].is_empty() {
+                    // Ensure at least glyph 0 is valid if a face was selected but
+                    // every character ended up covered by an earlier face.
+                    used_gids[idx].insert(0);
+                }
+                embedded.push(build_embedded_font_from_gids(
+                    face,
+                    &used_gids[idx],
+                    &gid_to_unicode[idx],
+                )?);
+            }
+            (embedded, all_shaped)
         };
         let mut objects: Vec<Vec<u8>> = Vec::new();
         objects.push(Vec::new()); // catalog
@@ -610,7 +753,11 @@ impl PdfDocument {
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources {} /Contents {} 0 R /StructParents {}{} >>",
                 page.width, page.height, resources, content_obj, index, annotations
             ).into_bytes());
-            let commands = render_page_commands(page, &unicode_fonts)?;
+            let page_shaped = shaped_pages
+                .get(index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let commands = render_page_commands(page, page_shaped, &unicode_fonts)?;
             objects.push(
                 format!(
                     "<< /Length {} >>\nstream\n{}endstream",
@@ -750,6 +897,7 @@ fn empty_pdf() -> Result<Vec<u8>> {
 
 fn render_page_commands(
     page: &PdfPage,
+    shaped_lines: &[ShapedLine],
     unicode_fonts: &[EmbeddedUnicodeFont],
 ) -> Result<String> {
     if page.unicode_texts.is_empty() {
@@ -758,7 +906,7 @@ fn render_page_commands(
     const PREFIX: &str = "__LO_UNICODE_TEXT_";
     const SUFFIX: &str = "__";
     let src = page.commands.as_str();
-    let mut out = String::with_capacity(src.len() + page.unicode_texts.len() * 32);
+    let mut out = String::with_capacity(src.len() + page.unicode_texts.len() * 64);
     let mut cursor = 0usize;
     while let Some(rel) = src[cursor..].find(PREFIX) {
         let start = cursor + rel;
@@ -767,8 +915,10 @@ fn render_page_commands(
         if let Some(end_rel) = src[num_start..].find(SUFFIX) {
             let num_end = num_start + end_rel;
             if let Ok(index) = src[num_start..num_end].parse::<usize>() {
-                if let Some(text) = page.unicode_texts.get(index) {
-                    let encoded = encode_unicode_text(text, unicode_fonts)?;
+                if let (Some(text), Some(shaped)) =
+                    (page.unicode_texts.get(index), shaped_lines.get(index))
+                {
+                    let encoded = encode_shaped_unicode_line(text, shaped, unicode_fonts);
                     out.push_str(&encoded);
                     cursor = num_end + SUFFIX.len();
                     continue;
@@ -782,60 +932,105 @@ fn render_page_commands(
     Ok(out)
 }
 
-fn encode_unicode_text(text: &UnicodeText, fonts: &[EmbeddedUnicodeFont]) -> Result<String> {
-    let mut encoded = String::new();
-    let mut active_font = None;
-    let mut segment = String::new();
-    for ch in text.text.chars() {
-        let Some(font_index) = fonts
-            .iter()
-            .position(|font| font.char_to_cid.contains_key(&ch))
-        else {
-            if crate::unicode_font::is_skippable_missing_symbol(ch) {
-                continue;
-            }
-            return Err(LoError::Unsupported(format!(
-                "Unicode PDF fonts do not contain U+{:04X}",
-                ch as u32
-            )));
-        };
-        if active_font.is_some_and(|active| active != font_index) {
-            append_unicode_segment(
-                &mut encoded,
-                active_font.expect("active font"),
-                text.size,
-                &segment,
-                fonts,
-            )?;
-            segment.clear();
+fn encode_shaped_unicode_line(
+    meta: &UnicodeText,
+    shaped: &ShapedLine,
+    fonts: &[EmbeddedUnicodeFont],
+) -> String {
+    let total_w_pt = shaped.total_advance_1000 * meta.size / 1000.0;
+    let start_x = match meta.align {
+        PdfTextAlign::Left => meta.anchor_x,
+        PdfTextAlign::Center => meta.anchor_x - total_w_pt * 0.5,
+        PdfTextAlign::Right => meta.anchor_x - total_w_pt,
+    };
+
+    let mut out = String::new();
+    let mut cur_x = start_x;
+    out.push_str(&format!(
+        "1 0 {:.2} 1 {cur_x:.2} {:.2} Tm\n",
+        meta.shear, meta.y
+    ));
+
+    for run in &shaped.runs {
+        if run.glyphs.is_empty() {
+            continue;
         }
-        active_font = Some(font_index);
-        segment.push(ch);
+        let font = &fonts[run.font_index];
+        let use_actual = ShapedLine::needs_actual_text(run) && !run.logical_text.is_empty();
+        if use_actual {
+            out.push_str(&format!(
+                "/Span <</ActualText <FEFF{}>>> BDC\n",
+                utf16be_hex_str(&run.logical_text)
+            ));
+        }
+        out.push_str(&format!("/FU{} {} Tf\n", run.font_index, meta.size));
+        emit_shaped_run_glyphs(&mut out, run, font, meta, &mut cur_x);
+        if use_actual {
+            out.push_str("EMC\n");
+        }
     }
-    if let Some(font_index) = active_font {
-        append_unicode_segment(
-            &mut encoded,
-            font_index,
-            text.size,
-            &segment,
-            fonts,
-        )?;
-    }
-    Ok(encoded)
+    out
 }
 
-fn append_unicode_segment(
-    output: &mut String,
-    font_index: usize,
-    size: f32,
-    text: &str,
-    fonts: &[EmbeddedUnicodeFont],
-) -> Result<()> {
-    output.push_str(&format!(
-        "/FU{font_index} {size} Tf\n{} Tj\n",
-        fonts[font_index].encode_hex(text)?
-    ));
-    Ok(())
+fn emit_shaped_run_glyphs(
+    out: &mut String,
+    run: &ShapedRun,
+    font: &EmbeddedUnicodeFont,
+    meta: &UnicodeText,
+    cur_x: &mut f32,
+) {
+    let mut tj_buf = String::new();
+    let mut hex_buf = String::new();
+
+    let flush_hex = |tj_buf: &mut String, hex_buf: &mut String| {
+        if !hex_buf.is_empty() {
+            tj_buf.push('<');
+            tj_buf.push_str(hex_buf);
+            tj_buf.push('>');
+            hex_buf.clear();
+        }
+    };
+    let flush_tj = |out: &mut String, tj_buf: &mut String, hex_buf: &mut String| {
+        flush_hex(tj_buf, hex_buf);
+        if !tj_buf.is_empty() {
+            out.push('[');
+            out.push_str(tj_buf);
+            out.push_str("] TJ\n");
+            tj_buf.clear();
+        }
+    };
+
+    let scale = meta.size / 1000.0;
+    for glyph in &run.glyphs {
+        let Some(cid) = font.remap_gid(glyph.old_gid) else {
+            continue;
+        };
+        let has_offset = glyph.x_offset_1000.abs() > 0.5 || glyph.y_offset_1000.abs() > 0.5;
+        if has_offset {
+            flush_tj(out, &mut tj_buf, &mut hex_buf);
+            let gx = *cur_x + glyph.x_offset_1000 * scale;
+            let gy = meta.y + glyph.y_offset_1000 * scale;
+            out.push_str(&format!(
+                "1 0 {:.2} 1 {gx:.2} {gy:.2} Tm\n<{cid:04X}> Tj\n",
+                meta.shear
+            ));
+            *cur_x += glyph.x_advance_1000 * scale;
+            out.push_str(&format!(
+                "1 0 {:.2} 1 {:.2} {:.2} Tm\n",
+                meta.shear, *cur_x, meta.y
+            ));
+        } else {
+            hex_buf.push_str(&format!("{cid:04X}"));
+            let nominal_w = font.width_1000_for_cid(cid);
+            let adjust = (nominal_w - glyph.x_advance_1000).round() as i32;
+            if adjust != 0 {
+                flush_hex(&mut tj_buf, &mut hex_buf);
+                tj_buf.push_str(&format!(" {adjust} "));
+            }
+            *cur_x += glyph.x_advance_1000 * scale;
+        }
+    }
+    flush_tj(out, &mut tj_buf, &mut hex_buf);
 }
 
 fn append_unicode_font_objects(
@@ -914,7 +1109,11 @@ fn append_unicode_font_objects(
 }
 
 fn document_language(chars: &BTreeSet<char>) -> &'static str {
-    if chars.iter().any(|ch| matches!(*ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)) {
+    if chars.iter().any(|ch| matches!(*ch as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF)) {
+        "ar"
+    } else if chars.iter().any(|ch| matches!(*ch as u32, 0x0590..=0x05FF)) {
+        "he"
+    } else if chars.iter().any(|ch| matches!(*ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)) {
         "zh-CN"
     } else if chars.iter().any(|ch| matches!(*ch as u32, 0x3040..=0x30FF)) {
         "ja"
@@ -985,5 +1184,45 @@ mod tests {
         ] {
             assert!(bytes.windows(marker.len()).any(|window| window == marker));
         }
+    }
+
+    #[test]
+    fn bold_unicode_text_sets_matching_stroke_color_for_faux_bold() {
+        let mut doc = PdfDocument::new();
+        let page = doc.add_page(400.0, 200.0);
+        doc.page_mut(page).unwrap().text_aligned_rgb(
+            380.0,
+            120.0,
+            18.0,
+            PdfFont::HelveticaBold,
+            "د وړاندې کولو لاره",
+            0.769,
+            0.592,
+            0.235,
+            PdfTextAlign::Right,
+            Some(true),
+        );
+        let commands = &doc.pages()[0].commands;
+        assert!(
+            commands.contains("0.769 0.592 0.235 RG\n"),
+            "bold Unicode faux-bold must stroke with the text fill color, not black: {commands}"
+        );
+        assert!(commands.contains("2 Tr\n"));
+        assert!(commands.contains("0 Tr\n1 w\n0 0 0 RG\n"));
+    }
+
+    #[test]
+    fn aligned_win_ansi_text_shifts_anchor_for_center_and_right() {
+        let mut doc = PdfDocument::new();
+        let page = doc.add_page(400.0, 200.0);
+        {
+            let p = doc.page_mut(page).unwrap();
+            p.text_aligned_rgb(200.0, 150.0, 12.0, PdfFont::Helvetica, "01", 1.0, 1.0, 1.0, PdfTextAlign::Center, None);
+            p.text_aligned_rgb(380.0, 120.0, 12.0, PdfFont::Helvetica, "02 / 24", 0.0, 0.0, 0.0, PdfTextAlign::Right, None);
+        }
+        let commands = &doc.pages()[0].commands;
+        // Center anchor 200 - width("01")/2 (~193.3) < 200; Right anchor 380 - width("02 / 24") (~340) < 380.
+        assert!(!commands.contains("1 200.00 150.00 Tm"), "center text was not shifted: {commands}");
+        assert!(!commands.contains("1 380.00 120.00 Tm"), "right text was not shifted: {commands}");
     }
 }

@@ -56,6 +56,21 @@ pub struct ShapeStyle {
     pub stroke_width_mm: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerticalAlignment {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextBoxShape {
+    #[default]
+    Rectangle,
+    Ellipse,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextBoxStyle {
     pub padding: Length,
@@ -63,6 +78,19 @@ pub struct TextBoxStyle {
     pub foreground: String,
     pub font_size_pt: Option<f32>,
     pub bold: bool,
+    pub italic: bool,
+    pub alignment: Alignment,
+    pub vertical_alignment: VerticalAlignment,
+    pub rtl: Option<bool>,
+    pub stroke: String,
+    pub stroke_width_pt: f32,
+    pub shape: TextBoxShape,
+    /// Optional explicit per-side inner text insets in points `(left, right, top, bottom)`.
+    pub insets_pt: Option<(f32, f32, f32, f32)>,
+    /// Optional line-height multiplier (e.g., `1.0`, `1.2`).
+    pub line_spacing: Option<f32>,
+    /// Extra vertical spacing (in points) added after each paragraph.
+    pub space_after_pt: f32,
 }
 
 impl Default for TextBoxStyle {
@@ -73,6 +101,16 @@ impl Default for TextBoxStyle {
             foreground: String::new(),
             font_size_pt: None,
             bold: false,
+            italic: false,
+            alignment: Alignment::Start,
+            vertical_alignment: VerticalAlignment::Top,
+            rtl: None,
+            stroke: String::new(),
+            stroke_width_pt: 0.0,
+            shape: TextBoxShape::Rectangle,
+            insets_pt: None,
+            line_spacing: None,
+            space_after_pt: 0.0,
         }
     }
 }

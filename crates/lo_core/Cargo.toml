@@ -1,6 +1,6 @@
 [package]
 name = "lo_core"
-version = "0.8.1"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,6 +15,8 @@ path = "src/lib.rs"
 
 [dependencies]
 fontdb = "0.24.0"
+harfrust = "0.16.2"
 image = { version = "=0.25.10", default-features = false, features = ["webp", "jpeg"] }
-skrifa = { version = "0.47.0", default-features = false, features = ["std"] }
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 subsetter = { version = "0.2.6", default-features = false }
+unicode-bidi = "0.3.18"

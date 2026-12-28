@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use lo_core::{
-    parse_xml_document, ImageElement, LayoutPlaceholder, Length, LoError, Presentation, Rect,
-    Result, Shape, ShapeKind, ShapeStyle, Size, Slide, SlideElement, SlideLayout, SlideMaster,
-    TextBox, TextBoxStyle, XmlItem, XmlNode,
+    parse_xml_document, Alignment, ImageElement, LayoutPlaceholder, Length, LoError, Presentation,
+    Rect, Result, Shape, ShapeKind, ShapeStyle, Size, Slide, SlideElement, SlideLayout,
+    SlideMaster, TextBox, TextBoxShape, TextBoxStyle, VerticalAlignment, XmlItem, XmlNode,
 };
 use lo_zip::{rels_path_for, resolve_part_target, ZipArchive};
 
@@ -242,9 +242,19 @@ pub fn from_pptx_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<Present
 
     if let Some(list) = presentation_xml.child("sldIdLst") {
         for (index, slide_id) in list.children_named("sldId").enumerate() {
-            let target = slide_id
-                .attr("r:id")
-                .or_else(|| slide_id.attr("id"))
+            let rel_id = slide_id
+                .attributes
+                .get("r:id")
+                .map(String::as_str)
+                .or_else(|| {
+                    slide_id
+                        .attributes
+                        .iter()
+                        .find(|(k, _)| k.ends_with(":id"))
+                        .map(|(_, v)| v.as_str())
+                })
+                .or_else(|| slide_id.attr("id"));
+            let target = rel_id
                 .and_then(|id| rels.by_id.get(id))
                 .cloned()
                 .unwrap_or_else(|| format!("ppt/slides/slide{}.xml", index + 1));
@@ -768,6 +778,11 @@ fn walk_pptx_template_tree(
                     elements.push(SlideElement::Image(image));
                 }
             }
+            "cxnSp" => {
+                if let Some(line) = parse_pptx_connector(child, colors) {
+                    elements.push(SlideElement::Shape(line));
+                }
+            }
             _ => {}
         }
     }
@@ -1207,6 +1222,11 @@ fn walk_pptx_sp_tree(
             "sp" => {
                 parse_pptx_shape_into(child, slide, title_set, colors, layout_phs, master_phs)
             }
+            "cxnSp" => {
+                if let Some(line) = parse_pptx_connector(child, colors) {
+                    slide.elements.push(SlideElement::Shape(line));
+                }
+            }
             "grpSp" => {
                 let start = slide.elements.len();
                 walk_pptx_sp_tree(
@@ -1310,6 +1330,17 @@ fn parse_pptx_shape_into(
         }
         if !textbox_style.bold {
             textbox_style.bold = ph.textbox_style.bold;
+        }
+        if !textbox_style.italic {
+            textbox_style.italic = ph.textbox_style.italic;
+        }
+        if textbox_style.rtl.is_none() {
+            textbox_style.rtl = ph.textbox_style.rtl;
+            if textbox_style.alignment == Alignment::Start
+                && ph.textbox_style.alignment != Alignment::Start
+            {
+                textbox_style.alignment = ph.textbox_style.alignment.clone();
+            }
         }
     }
     if matches!(placeholder, "title" | "ctrTitle" | "subTitle") && !paragraphs.is_empty() {
@@ -1426,18 +1457,49 @@ fn resolve_color(node: &XmlNode, colors: &ColorContext) -> Option<String> {
     None
 }
 
+fn parse_pptx_connector(cxn: &XmlNode, colors: &ColorContext) -> Option<Shape> {
+    let sp_pr = cxn.child("spPr")?;
+    let xfrm = sp_pr.child("xfrm")?;
+    let rect = parse_pptx_transform_opt(cxn);
+    let (Some(x), Some(y), Some(w), Some(h)) = (rect.x, rect.y, rect.w, rect.h) else {
+        return None;
+    };
+    let style = parse_pptx_shape_style(cxn, colors);
+    if style.stroke.is_empty() {
+        return None;
+    }
+    let flip_h = matches!(xfrm.attr("flipH"), Some("1" | "true"));
+    let flip_v = matches!(xfrm.attr("flipV"), Some("1" | "true"));
+    let (x1, dx) = if flip_h { (x + w, -w) } else { (x, w) };
+    let (y1, dy) = if flip_v { (y + h, -h) } else { (y, h) };
+    Some(Shape {
+        frame: Rect::new(
+            Length::mm(x1),
+            Length::mm(y1),
+            Length::mm(dx),
+            Length::mm(dy),
+        ),
+        style,
+        kind: ShapeKind::Line,
+    })
+}
+
 fn parse_pptx_shape_style(shape: &XmlNode, colors: &ColorContext) -> ShapeStyle {
     let mut style = ShapeStyle::default();
     if let Some(sp_pr) = shape.child("spPr") {
-        if let Some(fill) = sp_pr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
-            style.fill = fill;
+        if sp_pr.child("noFill").is_none() {
+            if let Some(fill) = sp_pr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
+                style.fill = fill;
+            }
         }
         if let Some(ln) = sp_pr.child("ln") {
-            if let Some(stroke) = ln.child("solidFill").and_then(|n| resolve_color(n, colors)) {
-                style.stroke = stroke;
-            }
-            if let Some(w) = ln.attr("w").and_then(|v| v.parse::<f32>().ok()) {
-                style.stroke_width_mm = (w / 36_000.0).round().clamp(0.0, 20.0) as u16;
+            if ln.child("noFill").is_none() {
+                if let Some(stroke) = ln.child("solidFill").and_then(|n| resolve_color(n, colors)) {
+                    style.stroke = stroke;
+                }
+                if let Some(w) = ln.attr("w").and_then(|v| v.parse::<f32>().ok()) {
+                    style.stroke_width_mm = (w / 36_000.0).round().clamp(0.0, 20.0) as u16;
+                }
             }
         }
     }
@@ -1447,60 +1509,182 @@ fn parse_pptx_shape_style(shape: &XmlNode, colors: &ColorContext) -> ShapeStyle 
 fn parse_pptx_textbox_style(shape: &XmlNode, colors: &ColorContext) -> TextBoxStyle {
     let mut style = TextBoxStyle::default();
     if let Some(sp_pr) = shape.child("spPr") {
-        if let Some(fill) = sp_pr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
-            style.background = fill;
+        if sp_pr.child("noFill").is_none() {
+            if let Some(fill) = sp_pr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
+                style.background = fill;
+            }
+        }
+        if let Some(ln) = sp_pr.child("ln") {
+            if ln.child("noFill").is_none() {
+                if let Some(stroke) = ln.child("solidFill").and_then(|n| resolve_color(n, colors)) {
+                    style.stroke = stroke;
+                    style.stroke_width_pt = ln
+                        .attr("w")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .map(|v| (v / 12_700.0).clamp(0.4, 24.0))
+                        .unwrap_or(0.75);
+                }
+            }
+        }
+        if matches!(
+            sp_pr
+                .child("prstGeom")
+                .and_then(|geom| geom.attr("prst")),
+            Some("ellipse")
+        ) {
+            style.shape = TextBoxShape::Ellipse;
         }
     }
+
     if let Some(tx_body) = shape.child("txBody") {
-        let mut rprs = Vec::new();
-        tx_body.descendants_named("rPr", &mut rprs);
-        for rpr in &rprs {
-            if style.foreground.is_empty() {
-                if let Some(fg) = rpr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
-                    style.foreground = fg;
-                }
-            }
-            if style.font_size_pt.is_none() {
-                if let Some(sz) = rpr
-                    .attr("sz")
+        if let Some(body_pr) = tx_body.child("bodyPr") {
+            style.vertical_alignment = match body_pr.attr("anchor") {
+                Some("ctr") => VerticalAlignment::Middle,
+                Some("b") => VerticalAlignment::Bottom,
+                _ => VerticalAlignment::Top,
+            };
+            let parse_ins = |key: &str| {
+                body_pr
+                    .attr(key)
                     .and_then(|v| v.parse::<f32>().ok())
-                    .map(|v| v / 100.0)
-                    .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 200.0)
-                {
-                    style.font_size_pt = Some(sz);
+                    .map(|v| (v / 12_700.0).max(0.0))
+            };
+            if body_pr.attr("lIns").is_some()
+                || body_pr.attr("rIns").is_some()
+                || body_pr.attr("tIns").is_some()
+                || body_pr.attr("bIns").is_some()
+            {
+                let l = parse_ins("lIns").unwrap_or(7.2);
+                let r = parse_ins("rIns").unwrap_or(7.2);
+                let t = parse_ins("tIns").unwrap_or(3.6);
+                let b = parse_ins("bIns").unwrap_or(3.6);
+                style.insets_pt = Some((l, r, t, b));
+            }
+        }
+
+        // Parse paragraph alignment, RTL direction, line spacing, and paragraph spacing
+        // from the first non-empty paragraph (or first paragraph if all empty).
+        let mut explicit_align: Option<Alignment> = None;
+        for p in tx_body.children_named("p") {
+            if let Some(p_pr) = p.child("pPr") {
+                if explicit_align.is_none() {
+                    explicit_align = match p_pr.attr("algn") {
+                        Some("l") => Some(Alignment::Start),
+                        Some("ctr") => Some(Alignment::Center),
+                        Some("r") => Some(Alignment::End),
+                        Some("just") => Some(Alignment::Justify),
+                        _ => None,
+                    };
+                }
+                if style.rtl.is_none() {
+                    style.rtl = match p_pr.attr("rtl") {
+                        Some("1" | "true") => Some(true),
+                        Some("0" | "false") => Some(false),
+                        _ => None,
+                    };
+                }
+                if style.line_spacing.is_none() {
+                    style.line_spacing = p_pr
+                        .child("lnSpc")
+                        .and_then(|ls| ls.child("spcPct"))
+                        .and_then(|pct| pct.attr("val"))
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .map(|v| (v / 100_000.0).clamp(0.85, 2.5));
+                }
+                if style.space_after_pt == 0.0 {
+                    if let Some(pts) = p_pr
+                        .child("spcAft")
+                        .and_then(|sa| sa.child("spcPts"))
+                        .and_then(|sp| sp.attr("val"))
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .map(|v| (v / 100.0).clamp(0.0, 48.0))
+                    {
+                        style.space_after_pt = pts;
+                    }
                 }
             }
-            if !style.bold && matches!(rpr.attr("b"), Some("1" | "true")) {
-                style.bold = true;
+        }
+        if let Some(align) = explicit_align {
+            style.alignment = align;
+        } else if style.rtl == Some(true) {
+            style.alignment = Alignment::End;
+        }
+
+        // Choose the dominant text run (by alphanumeric content length, falling back
+        // to non-whitespace length) so decorative bullet runs like `● ` do not hijack
+        // the foreground color or font size of the entire textbox.
+        let mut run_candidates: Vec<(usize, usize, &XmlNode)> = Vec::new();
+        for p in tx_body.children_named("p") {
+            for r in p.children_named("r").chain(p.children_named("fld")) {
+                let Some(rpr) = r.child("rPr") else {
+                    continue;
+                };
+                let text = r
+                    .child("t")
+                    .map(|t| t.text_content())
+                    .unwrap_or_default();
+                let alnum_len = text.chars().filter(|c| c.is_alphanumeric()).count();
+                let non_ws_len = text.chars().filter(|c| !c.is_whitespace()).count();
+                run_candidates.push((alnum_len, non_ws_len, rpr));
+            }
+        }
+        run_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (_, _, rpr) in &run_candidates {
+            apply_rpr_to_textbox_style(&mut style, rpr, colors);
+        }
+
+        if style.foreground.is_empty() || style.font_size_pt.is_none() || !style.bold {
+            let mut rprs = Vec::new();
+            tx_body.descendants_named("rPr", &mut rprs);
+            for rpr in &rprs {
+                apply_rpr_to_textbox_style(&mut style, rpr, colors);
             }
         }
         if style.foreground.is_empty() || style.font_size_pt.is_none() || !style.bold {
             let mut def_rprs = Vec::new();
             tx_body.descendants_named("defRPr", &mut def_rprs);
             for rpr in &def_rprs {
-                if style.foreground.is_empty() {
-                    if let Some(fg) = rpr.child("solidFill").and_then(|n| resolve_color(n, colors))
-                    {
-                        style.foreground = fg;
-                    }
-                }
-                if style.font_size_pt.is_none() {
-                    if let Some(sz) = rpr
-                        .attr("sz")
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .map(|v| v / 100.0)
-                        .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 200.0)
-                    {
-                        style.font_size_pt = Some(sz);
-                    }
-                }
-                if !style.bold && matches!(rpr.attr("b"), Some("1" | "true")) {
-                    style.bold = true;
-                }
+                apply_rpr_to_textbox_style(&mut style, rpr, colors);
+            }
+        }
+    }
+    if style.foreground.is_empty() {
+        if let Some(font_ref) = shape.child("style").and_then(|s| s.child("fontRef")) {
+            if let Some(fg) = resolve_color(font_ref, colors) {
+                style.foreground = fg;
             }
         }
     }
     style
+}
+
+fn apply_rpr_to_textbox_style(
+    style: &mut TextBoxStyle,
+    rpr: &XmlNode,
+    colors: &ColorContext,
+) {
+    if style.foreground.is_empty() {
+        if let Some(fg) = rpr.child("solidFill").and_then(|n| resolve_color(n, colors)) {
+            style.foreground = fg;
+        }
+    }
+    if style.font_size_pt.is_none() {
+        if let Some(sz) = rpr
+            .attr("sz")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|v| v / 100.0)
+            .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 200.0)
+        {
+            style.font_size_pt = Some(sz);
+        }
+    }
+    if !style.bold && matches!(rpr.attr("b"), Some("1" | "true")) {
+        style.bold = true;
+    }
+    if !style.italic && matches!(rpr.attr("i"), Some("1" | "true")) {
+        style.italic = true;
+    }
 }
 
 fn parse_pptx_transform_opt(shape: &XmlNode) -> PartialRect {
@@ -1546,8 +1730,19 @@ fn parse_pptx_text_body(body: &XmlNode) -> Vec<String> {
     let mut paragraphs = Vec::new();
     for paragraph in body.children_named("p") {
         let text = collect_paragraph_text(paragraph);
-        if !text.trim().is_empty() {
-            paragraphs.push(text.trim().to_string());
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let bullet = paragraph
+                .child("pPr")
+                .filter(|p_pr| p_pr.child("buNone").is_none())
+                .and_then(|p_pr| p_pr.child("buChar"))
+                .and_then(|b| b.attr("char"))
+                .filter(|c| !c.is_empty());
+            if let Some(ch) = bullet {
+                paragraphs.push(format!("{ch} {trimmed}"));
+            } else {
+                paragraphs.push(trimmed.to_string());
+            }
         }
     }
     paragraphs

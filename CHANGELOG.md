@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.0 - Complex-script RTL/BiDi PDF shaping and PPTX layout fidelity
+
+- Add pure-Rust HarfBuzz OpenType/AAT text shaping (`harfrust`) and UAX #9
+  Unicode BiDi visual reordering (`unicode-bidi`) to `lo_core`'s PDF canvas so
+  Arabic, Pashto, Persian, Urdu, Hebrew, Indic, and mixed RTL/LTR text render
+  with proper contextual joining, ligatures, mark offsets, and visual-to-logical
+  `ToUnicode` extraction across all `libreoffice-pure` PDF exports.
+- Prioritize complex-script fonts carrying `GSUB`/`morx` shaping tables and
+  allow multi-codepoint GID sharing in `lo_core` font subsetting; fix faux-bold
+  Unicode text stroke color so colored bold headings no longer outline in black.
+- Add real shaped/AFM text-width measurement (`measure_pdf_text_width`) and
+  horizontal text alignment (`PdfPage::text_aligned_rgb` + `PdfTextAlign`) plus
+  `PdfPage::ellipse_fill_rgb`.
+- Improve PPTX import and Impress PDF/raster rendering:
+  - Honor `<p:sldIdLst>` slide ordering for arbitrary XML relationship namespace
+    prefixes (`r:id`, `ns1:id`, etc.).
+  - Import `<p:cxnSp>` connectors with `flipH`/`flipV` orientation and render
+    lines without distorting zero-width/zero-height axes.
+  - Preserve shape geometry (`TextBoxShape::Ellipse`), optional strokes,
+    `<a:bodyPr>` insets and vertical anchoring (`Top`/`Middle`/`Bottom`),
+    paragraph alignment/RTL direction/spacing, and dominant text-run styling so
+    bullet prefixes do not hijack textbox color/font size.
+  - Wrap and align Impress textboxes with real shaped font metrics and remove
+    synthetic wireframe borders on borderless textboxes in raster output.
+
 ## 0.5.9 - Fallible PDF export for uncovered Unicode glyphs
 
 - Route `lo_impress::save_as(..., "pdf")` (including `pptx_to_pdf_bytes` and
